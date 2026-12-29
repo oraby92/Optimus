@@ -200,3 +200,83 @@ def test_registry() -> None:
     assert ConnectorRegistry.contains("imessage")
     cls = ConnectorRegistry.get("imessage")
     assert cls.connector_id == "imessage"
+
+
+# ---------------------------------------------------------------------------
+# Test 9 — text that is only in attributedBody (macOS Ventura and later)
+# ---------------------------------------------------------------------------
+
+_BODY_HEAD = (
+    b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString"
+    b"\x00\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84"
+)
+_BODY_TAIL = (
+    b"\x86\x84\x02iI\x01\x05\x92\x84\x84\x84\x0cNSDictionary\x00\x94\x84\x01i\x01"
+)
+
+
+def _attributed_body(text: str, *, mutable: bool = False) -> bytes:
+    """Build an attributedBody blob the way Messages writes it."""
+    raw = text.encode("utf-8")
+    if len(raw) < 0x80:
+        length = bytes([len(raw)])
+    elif len(raw) < 0x8000:
+        length = b"\x81" + len(raw).to_bytes(2, "little")
+    else:
+        length = b"\x82" + len(raw).to_bytes(4, "little")
+    name = b"\x08NSString\x01\x94"
+    if mutable:
+        name = b"\x0fNSMutableString\x01\x84\x84\x08NSString\x01\x95"
+    return _BODY_HEAD + name + b"\x84\x01+" + length + raw + _BODY_TAIL
+
+
+@pytest.mark.parametrize("mutable", [False, True])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "See you at 8",
+        "Schöne Grüße 🎉",
+        "+1",
+        "a" * 127,
+        "é" * 64,
+        "b" * 300,
+        "c" * 40000,
+    ],
+)
+def test_sync_reads_attributed_body(fake_db: Path, text: str, mutable: bool) -> None:
+    """A message with NULL text gets its text from attributedBody."""
+    from ultron.connectors.imessage import IMessageConnector  # noqa: PLC0415
+
+    body = _attributed_body(text, mutable=mutable)
+    with sqlite3.connect(str(fake_db)) as conn:
+        conn.execute("ALTER TABLE message ADD COLUMN attributedBody BLOB")
+        conn.execute("UPDATE message SET text = NULL, attributedBody = ?", (body,))
+        # The text column wins when both are set
+        conn.execute("UPDATE message SET text = 'plain' WHERE ROWID = 1")
+    conn.close()
+
+    docs = list(IMessageConnector(db_path=str(fake_db)).sync())
+
+    assert [d.content for d in docs] == ["plain", text, text]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        b"",
+        b"not a typedstream",
+        _attributed_body("\ufffc"),
+        _attributed_body("cut off")[: len(_BODY_HEAD) + 18],
+    ],
+)
+def test_sync_skips_messages_without_text(fake_db: Path, body) -> None:
+    """Attachments without a caption and unreadable bodies yield nothing."""
+    from ultron.connectors.imessage import IMessageConnector  # noqa: PLC0415
+
+    with sqlite3.connect(str(fake_db)) as conn:
+        conn.execute("ALTER TABLE message ADD COLUMN attributedBody BLOB")
+        conn.execute("UPDATE message SET text = NULL, attributedBody = ?", (body,))
+    conn.close()
+
+    assert list(IMessageConnector(db_path=str(fake_db)).sync()) == []

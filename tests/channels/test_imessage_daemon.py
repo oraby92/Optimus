@@ -106,3 +106,32 @@ def test_poll_skips_own_messages(tmp_path: Path) -> None:
         chat_identifier="+15551234567",
     )
     assert len(messages) == 0
+
+
+def test_poll_reads_attributed_body(tmp_path: Path) -> None:
+    """Since macOS Ventura the text is mostly in attributedBody only."""
+    from ultron.channels.imessage_daemon import poll_new_messages
+
+    db_path = tmp_path / "chat.db"
+    _create_fake_chat_db(db_path)
+    body = (
+        b"\x04\x0bstreamtyped\x84\x84\x08NSString\x01\x94\x84\x01+\x0bHello again\x86"
+    )
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("ALTER TABLE message ADD COLUMN attributedBody BLOB")
+    conn.execute("INSERT INTO message VALUES (2, NULL, 1, 0, 0, ?)", (body,))
+    conn.execute("INSERT INTO message VALUES (3, NULL, 1, 0, 0, NULL)")
+    conn.execute("INSERT INTO chat_message_join VALUES (1, 2), (1, 3)")
+    conn.commit()
+    conn.close()
+
+    messages = poll_new_messages(
+        db_path=str(db_path),
+        last_rowid=0,
+        chat_identifier="+15551234567",
+    )
+
+    assert [(m["rowid"], m["text"]) for m in messages] == [
+        (1, "Hello agent"),
+        (2, "Hello again"),
+    ]

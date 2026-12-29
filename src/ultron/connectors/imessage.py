@@ -1,8 +1,7 @@
 """iMessage connector — reads directly from the macOS Messages SQLite database.
 
 No API calls, no OAuth.  The connector opens ``~/Library/Messages/chat.db``
-in read-only mode and yields one :class:`Document` per message that has
-non-NULL text.
+in read-only mode and yields one :class:`Document` per message that has text.
 
 Requires **Full Disk Access** granted to the terminal / app in
 System Settings → Privacy & Security → Full Disk Access.
@@ -13,10 +12,16 @@ The iMessage database stores timestamps as nanoseconds since the Apple
 epoch of 2001-01-01 00:00:00 UTC.  Conversion formula::
 
     dt = datetime(2001, 1, 1, tzinfo=utc) + timedelta(seconds=apple_ns / 1_000_000_000)
+
+Text notes
+----------
+Since macOS Ventura most rows have NULL in ``text``. The text is then only in
+``attributedBody``, an ``NSAttributedString`` in Apple's typedstream format.
 """
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,6 +39,55 @@ _DEFAULT_DB_PATH = Path.home() / "Library" / "Messages" / "chat.db"
 
 # Apple epoch: 2001-01-01 00:00:00 UTC
 _APPLE_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
+
+
+# The text in ``attributedBody``: class name, a few class and object markers,
+# then a value of type "+" (bytes with a length in front).
+_BODY_TEXT_START = re.compile(rb"NSString.{1,8}?\x84\x01\+", re.DOTALL)
+
+# Stands for an attachment in the text of a message
+_ATTACHMENT_CHAR = "\ufffc"
+
+
+# ---------------------------------------------------------------------------
+# Text helpers
+# ---------------------------------------------------------------------------
+
+
+def _text_from_attributed_body(body: Optional[bytes]) -> Optional[str]:
+    """Return the plain text of an ``attributedBody`` blob, or ``None``.
+
+    The length in front of the text is one byte, or ``0x81`` and two bytes, or
+    ``0x82`` and four bytes (little-endian).
+    """
+    match = _BODY_TEXT_START.search(body) if body else None
+    if body is None or match is None:
+        return None
+    start = match.end()
+    size_bytes = {b"\x81": 2, b"\x82": 4}.get(body[start : start + 1], 0)
+    if size_bytes:
+        start += 1
+    length_end = start + (size_bytes or 1)
+    length = int.from_bytes(body[start:length_end], "little")
+    raw = body[length_end : length_end + length]
+    if len(raw) < length:
+        return None
+    text = raw.decode("utf-8", errors="replace")
+    # Nothing to index in a message that only has attachments
+    return text if text.replace(_ATTACHMENT_CHAR, "").strip() else None
+
+
+def message_text(
+    text: Optional[str], attributed_body: Optional[bytes]
+) -> Optional[str]:
+    """Return a message's text from its ``text`` and ``attributedBody`` columns."""
+    return text if text is not None else _text_from_attributed_body(attributed_body)
+
+
+def attributed_body_column(conn: sqlite3.Connection) -> str:
+    """Return the SQL for ``attributedBody``, which old databases don't have."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(message)")}
+    return "attributedBody" if "attributedBody" in columns else "NULL"
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +171,7 @@ class IMessageConnector(BaseConnector):
         Yields
         ------
         Document
-            One document per message with non-NULL text.
+            One document per message that has text.
         """
         db_path = str(self._db_path)
 
@@ -156,12 +210,14 @@ class IMessageConnector(BaseConnector):
                 chat_map[chat_id] = (chat_identifier, display_name)
 
             # ------------------------------------------------------------------
-            # 4. Query messages with non-NULL text
+            # 4. Query messages, with the text in either column
             # ------------------------------------------------------------------
+            body_column = attributed_body_column(conn)
             rows = conn.execute(
-                "SELECT ROWID, text, handle_id, date, is_from_me "
+                "SELECT ROWID, text, handle_id, date, is_from_me, "
+                f"  CASE WHEN text IS NULL THEN {body_column} END "
                 "FROM message "
-                "WHERE text IS NOT NULL "
+                f"WHERE text IS NOT NULL OR {body_column} IS NOT NULL "
                 "ORDER BY date ASC"
             ).fetchall()
 
@@ -170,7 +226,9 @@ class IMessageConnector(BaseConnector):
 
             for row in rows:
                 rowid: int = row[0]
-                text: str = row[1]
+                text = message_text(row[1], row[5])
+                if text is None:
+                    continue
                 handle_id: int = row[2] or 0
                 apple_ts: int = row[3] or 0
                 is_from_me: int = row[4] or 0

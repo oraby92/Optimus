@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List
 
+from ultron.connectors.imessage import attributed_body_column, message_text
 from ultron.core.paths import get_config_dir
 
 logger = logging.getLogger(__name__)
@@ -41,20 +42,29 @@ def poll_new_messages(
         return []
 
     try:
+        body_column = attributed_body_column(conn)
+        if body_column != "NULL":
+            body_column = f"m.{body_column}"
         rows = conn.execute(
             "SELECT m.ROWID as rowid, m.text, m.date, "
-            "c.chat_identifier "
+            f"c.chat_identifier, {body_column} AS body "
             "FROM message m "
             "JOIN chat_message_join cmj "
             "ON cmj.message_id = m.ROWID "
             "JOIN chat c ON c.ROWID = cmj.chat_id "
             "WHERE m.ROWID > ? AND m.is_from_me = 0 "
-            "AND m.text IS NOT NULL "
+            f"AND (m.text IS NOT NULL OR {body_column} IS NOT NULL) "
             "AND c.chat_identifier = ? "
             "ORDER BY m.ROWID ASC",
             (last_rowid, chat_identifier),
         ).fetchall()
-        return [dict(row) for row in rows]
+        messages = []
+        for row in rows:
+            message = dict(row)
+            message["text"] = message_text(message["text"], message.pop("body"))
+            if message["text"] is not None:
+                messages.append(message)
+        return messages
     finally:
         conn.close()
 
