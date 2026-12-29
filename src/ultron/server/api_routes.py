@@ -7,8 +7,9 @@ import inspect
 import io
 import json
 import logging
+import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import (
     APIRouter,
@@ -18,7 +19,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,23 @@ class SpeechSynthesizeRequest(BaseModel):
     text: str
     voice_id: Optional[str] = None
     speed: Optional[float] = None
+    backend: Optional[Literal["elevenlabs"]] = None
+    model: Optional[str] = Field(default=None, max_length=128)
+
+
+class SpeechSettingsUpdate(BaseModel):
+    backend: Optional[Literal["auto", "faster-whisper", "openai", "deepgram"]] = None
+    model: Optional[Literal["tiny", "base", "small", "medium", "large-v3"]] = None
+    language: Optional[str] = Field(default=None, max_length=32)
+    tts_backend: Optional[Literal["kokoro", "openai_tts", "cartesia", "elevenlabs"]] = (
+        None
+    )
+    voice_id: Optional[str] = Field(default=None, max_length=128)
+    voice_speed: Optional[float] = Field(default=None, ge=0.5, le=2.0)
+
+
+class ElevenLabsKeyUpdate(BaseModel):
+    api_key: str = Field(min_length=1, max_length=512)
 
 
 class MemoryStoreRequest(BaseModel):
@@ -997,6 +1015,134 @@ _SPEECH_MULTIPART_OVERHEAD_BYTES = 64 * 1024
 speech_router = APIRouter(prefix="/v1/speech", tags=["speech"])
 
 
+def _check_speech_request(request: Request, *, json_body: bool = False) -> None:
+    from ultron.server.ultron_brain import _check
+
+    _check(request, json_body=json_body)
+
+
+def _speech_config(request: Request):
+    config = getattr(request.app.state, "config", None)
+    if config is None:
+        from ultron.core.config import load_config
+
+        config = load_config()
+        request.app.state.config = config
+    return config
+
+
+@speech_router.get("/settings")
+async def get_speech_settings(request: Request):
+    """Return speech provider settings without exposing credentials."""
+    _check_speech_request(request)
+    config = _speech_config(request)
+    speech = config.speech
+    return {
+        "backend": speech.backend,
+        "model": speech.model,
+        "language": speech.language,
+        "tts_backend": speech.tts_backend,
+        "voice_id": speech.voice_id,
+        "voice_speed": speech.voice_speed,
+        "elevenlabs_configured": bool(os.environ.get("ELEVENLABS_API_KEY")),
+    }
+
+
+@speech_router.put("/settings")
+async def update_speech_settings(request: Request, body: SpeechSettingsUpdate):
+    """Persist speech settings and refresh the live STT/TTS backend choices."""
+    _check_speech_request(request, json_body=True)
+    config = _speech_config(request)
+    import tomlkit
+
+    from ultron.core.paths import get_config_path
+    from ultron.security.file_utils import secure_write_text
+
+    config_path = Path(
+        getattr(config, "_config_path", None)
+        or os.environ.get("OPENJARVIS_CONFIG")
+        or get_config_path()
+    )
+
+    document = (
+        tomlkit.parse(config_path.read_text(encoding="utf-8"))
+        if config_path.exists()
+        else tomlkit.document()
+    )
+    speech_table = document.get("speech")
+    if speech_table is None:
+        speech_table = tomlkit.table()
+        document["speech"] = speech_table
+    speech = config.speech
+    values = body.model_dump(exclude_unset=True, exclude_none=True)
+    backend_changed = values.get("backend", speech.backend) != speech.backend
+    model_changed = values.get("model", speech.model) != speech.model
+    tts_changed = any(
+        values.get(key, getattr(speech, key)) != getattr(speech, key)
+        for key in ("tts_backend", "voice_id", "voice_speed")
+    )
+    for key, value in values.items():
+        speech_table[key] = value
+        setattr(speech, key, value)
+    if values:
+        secure_write_text(config_path, tomlkit.dumps(document), mode=0o600)
+
+    if backend_changed or model_changed:
+        from ultron.speech._discovery import get_speech_backend
+
+        request.app.state.speech_backend = await asyncio.to_thread(
+            get_speech_backend, config
+        )
+    if tts_changed:
+        request.app.state.tts_backend = None
+        request.app.state.tts_resolved = False
+        request.app.state.tts_resolution_task = None
+    return await get_speech_settings(request)
+
+
+@speech_router.get("/elevenlabs/status")
+async def elevenlabs_key_status(request: Request):
+    """Report whether an ElevenLabs API key is configured."""
+    _check_speech_request(request)
+    return {"configured": bool(os.environ.get("ELEVENLABS_API_KEY"))}
+
+
+@speech_router.get("/elevenlabs/catalog")
+async def elevenlabs_catalog(request: Request):
+    """Verify the saved key and return voices/models available to that account."""
+    _check_speech_request(request)
+    from ultron.speech.elevenlabs_tts import ElevenLabsTTSBackend
+
+    backend = ElevenLabsTTSBackend()
+    if not backend.health():
+        raise HTTPException(status_code=400, detail="ElevenLabs API key is not set")
+    try:
+        voices, models = await asyncio.gather(
+            asyncio.to_thread(backend.voice_catalog),
+            asyncio.to_thread(backend.available_models),
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"voices": voices, "models": models}
+
+
+@speech_router.put("/elevenlabs/key")
+async def save_elevenlabs_key(body: ElevenLabsKeyUpdate, request: Request):
+    """Store an ElevenLabs key in the server's restricted credentials file."""
+    _check_speech_request(request, json_body=True)
+    from ultron.core.credentials import save_credential
+
+    try:
+        save_credential("speech", "ELEVENLABS_API_KEY", body.api_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    request.app.state.tts_backend = None
+    request.app.state.tts_resolved = False
+    request.app.state.tts_resolution_task = None
+    return {"configured": True}
+
+
 @speech_router.post("/transcribe")
 async def transcribe_speech(request: Request):
     """Transcribe uploaded audio to text."""
@@ -1048,6 +1194,10 @@ async def transcribe_speech(request: Request):
         chunks.append(chunk)
     audio_bytes = b"".join(chunks)
     language = form.get("language")
+    if not language:
+        config = getattr(request.app.state, "config", None)
+        speech_config = getattr(config, "speech", None)
+        language = getattr(speech_config, "language", "") or None
 
     from ultron import voice_id
 
@@ -1115,13 +1265,39 @@ async def speech_health(request: Request):
 _MAX_TTS_CHARS = 5000
 
 
-async def _resolve_tts_backend(request: Request):
+async def _resolve_tts_backend(
+    request: Request,
+    selected_backend: str | None = None,
+    selected_model: str | None = None,
+):
     """Return a healthy TTS backend, resolved once and cached on app state.
 
     Backends load models on construction, so this stays lazy: a server whose
     users never ask for audio never pays for it.
     """
     app = request.app
+    if selected_backend:
+
+        def discover_selected():
+            import ultron.speech  # noqa: F401
+            from ultron.core.registry import TTSRegistry
+
+            if not TTSRegistry.contains(selected_backend):
+                return None
+            kwargs = (
+                {"model": selected_model}
+                if selected_backend == "elevenlabs" and selected_model
+                else {}
+            )
+            backend = TTSRegistry.get(selected_backend)(**kwargs)
+            return backend if backend.health() else None
+
+        try:
+            return await asyncio.to_thread(discover_selected)
+        except Exception:
+            logger.exception("Selected TTS backend %s is unavailable", selected_backend)
+            return None
+
     if getattr(app.state, "tts_resolved", False):
         return getattr(app.state, "tts_backend", None)
 
@@ -1193,7 +1369,7 @@ async def synthesize_speech(request: Request, body: SpeechSynthesizeRequest):
             detail=f"Text exceeds {_MAX_TTS_CHARS} characters",
         )
 
-    backend = await _resolve_tts_backend(request)
+    backend = await _resolve_tts_backend(request, body.backend, body.model)
     if backend is None:
         raise HTTPException(
             status_code=501, detail="No text-to-speech backend available"

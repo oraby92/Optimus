@@ -44,7 +44,7 @@ def app_with_speech(mock_speech_backend):
 
 @pytest.fixture
 def client(app_with_speech):
-    return TestClient(app_with_speech)
+    return TestClient(app_with_speech, base_url="http://localhost")
 
 
 def test_transcribe_endpoint(client, mock_speech_backend):
@@ -58,6 +58,20 @@ def test_transcribe_endpoint(client, mock_speech_backend):
     assert data["language"] == "en"
     assert data["confidence"] == 0.95
     assert data["duration_seconds"] == 1.5
+
+
+def test_transcribe_endpoint_uses_configured_language(client, mock_speech_backend):
+    client.app.state.config = SimpleNamespace(speech=SimpleNamespace(language="de"))
+
+    response = client.post(
+        "/v1/speech/transcribe",
+        files={"file": ("test.wav", b"fake audio data", "audio/wav")},
+    )
+
+    assert response.status_code == 200
+    mock_speech_backend.transcribe.assert_called_once_with(
+        b"fake audio data", format="wav", language="de"
+    )
 
 
 def test_transcribe_endpoint_rejects_oversized_upload(client, mock_speech_backend):
@@ -156,6 +170,177 @@ def test_health_no_backend():
     assert data["available"] is False
 
 
+def test_speech_settings_are_saved_to_config_and_refresh_backends(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ultron.server.api_routes import speech_router
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text('[engine]\ndefault = "ollama"\n', encoding="utf-8")
+    config = SimpleNamespace(
+        _config_path=config_path,
+        speech=SimpleNamespace(
+            backend="auto",
+            model="base",
+            language="",
+            tts_backend="kokoro",
+            voice_id="bm_george",
+            voice_speed=1.0,
+        ),
+    )
+    app = FastAPI()
+    app.state.config = config
+    app.include_router(speech_router)
+    backend = object()
+
+    with (
+        patch("ultron.speech._discovery.get_speech_backend") as discover,
+        patch(
+            "ultron.server.api_routes.asyncio.to_thread", new_callable=AsyncMock
+        ) as offload,
+    ):
+        offload.return_value = backend
+        response = TestClient(app, base_url="http://localhost").put(
+            "/v1/speech/settings",
+            json={
+                "backend": "faster-whisper",
+                "model": "large-v3",
+                "language": "de",
+                "tts_backend": "elevenlabs",
+                "voice_id": "my-elevenlabs-voice",
+                "voice_speed": 1.1,
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["model"] == "large-v3"
+    assert config.speech.model == "large-v3"
+    assert app.state.speech_backend is backend
+    assert app.state.tts_resolved is False
+    assert app.state.tts_backend is None
+    offload.assert_awaited_once_with(discover, config)
+    discover.assert_not_called()
+    saved = config_path.read_text(encoding="utf-8")
+    assert 'default = "ollama"' in saved
+    assert 'model = "large-v3"' in saved
+    assert 'tts_backend = "elevenlabs"' in saved
+
+
+def test_speech_settings_patch_preserves_legacy_language_and_speed(tmp_path):
+    from fastapi import FastAPI
+
+    from ultron.server.api_routes import speech_router
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        '[speech]\nbackend = "faster-whisper"\nmodel = "base"\n'
+        'language = "hi"\ntts_backend = "kokoro"\n'
+        'voice_id = "bm_george"\nvoice_speed = 1.5\n',
+        encoding="utf-8",
+    )
+    config = SimpleNamespace(
+        _config_path=config_path,
+        speech=SimpleNamespace(
+            backend="faster-whisper",
+            model="base",
+            language="hi",
+            tts_backend="kokoro",
+            voice_id="bm_george",
+            voice_speed=1.5,
+        ),
+    )
+    app = FastAPI()
+    app.state.config = config
+    app.state.speech_backend = object()
+    app.include_router(speech_router)
+
+    with (
+        patch("ultron.speech._discovery.get_speech_backend") as discover,
+        patch(
+            "ultron.server.api_routes.asyncio.to_thread", new_callable=AsyncMock
+        ) as offload,
+    ):
+        client = TestClient(app, base_url="http://localhost")
+        unchanged = client.put(
+            "/v1/speech/settings", json={"backend": "faster-whisper"}
+        )
+        changed_language = client.put("/v1/speech/settings", json={"language": "pt-BR"})
+
+    assert unchanged.status_code == 200
+    assert changed_language.status_code == 200
+    assert config.speech.language == "pt-BR"
+    assert config.speech.voice_speed == 1.5
+    saved = config_path.read_text(encoding="utf-8")
+    assert 'language = "pt-BR"' in saved
+    assert "voice_speed = 1.5" in saved
+    offload.assert_not_awaited()
+    discover.assert_not_called()
+
+
+def test_speech_settings_rejects_a_foreign_origin(client):
+    response = client.get(
+        "/v1/speech/settings",
+        headers={"Origin": "https://attacker.example"},
+    )
+
+    assert response.status_code == 403
+
+
+def test_elevenlabs_key_endpoint_stores_secret_without_returning_it(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ultron.server.api_routes import speech_router
+
+    app = FastAPI()
+    app.include_router(speech_router)
+    client = TestClient(app, base_url="http://localhost")
+
+    with patch("ultron.core.credentials.save_credential") as save:
+        response = client.put(
+            "/v1/speech/elevenlabs/key",
+            json={"api_key": "private-test-key"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"configured": True}
+    assert "private-test-key" not in response.text
+    save.assert_called_once_with("speech", "ELEVENLABS_API_KEY", "private-test-key")
+    assert app.state.tts_resolved is False
+
+
+def test_elevenlabs_catalog_validates_key_and_returns_account_options():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ultron.server.api_routes import speech_router
+
+    backend = MagicMock()
+    backend.health.return_value = True
+    backend.voice_catalog.return_value = [{"voice_id": "voice-1", "name": "Voice One"}]
+    backend.available_models.return_value = [
+        {"model_id": "eleven_v3", "name": "Eleven v3"}
+    ]
+    app = FastAPI()
+    app.include_router(speech_router)
+
+    with patch(
+        "ultron.speech.elevenlabs_tts.ElevenLabsTTSBackend", return_value=backend
+    ):
+        response = TestClient(app, base_url="http://localhost").get(
+            "/v1/speech/elevenlabs/catalog"
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "voices": [{"voice_id": "voice-1", "name": "Voice One"}],
+        "models": [{"model_id": "eleven_v3", "name": "Eleven v3"}],
+    }
+    backend.voice_catalog.assert_called_once()
+    backend.available_models.assert_called_once()
+
+
 # ---------------------------------------------------------------------------
 # Text-to-speech
 # ---------------------------------------------------------------------------
@@ -231,6 +416,31 @@ def test_synthesize_honours_request_overrides(mock_tts_backend):
     kwargs = mock_tts_backend.synthesize.call_args.kwargs
     assert kwargs["voice_id"] == "de_DE-thorsten-medium"
     assert kwargs["speed"] == 1.5
+
+
+def test_synthesize_can_select_elevenlabs_backend(mock_tts_backend):
+    client = _tts_app(mock_tts_backend)
+
+    with patch(
+        "ultron.server.api_routes._resolve_tts_backend",
+        new_callable=AsyncMock,
+        return_value=mock_tts_backend,
+    ) as resolve:
+        response = client.post(
+            "/v1/speech/synthesize",
+            json={
+                "text": "Hallo",
+                "backend": "elevenlabs",
+                "voice_id": "voice-123",
+                "model": "eleven_v3",
+            },
+        )
+
+    assert response.status_code == 200
+    resolve.assert_awaited_once()
+    assert resolve.await_args.args[0].app is client.app
+    assert resolve.await_args.args[1:] == ("elevenlabs", "eleven_v3")
+    assert mock_tts_backend.synthesize.call_args.kwargs["voice_id"] == "voice-123"
 
 
 def test_synthesize_rejects_empty_text(mock_tts_backend):

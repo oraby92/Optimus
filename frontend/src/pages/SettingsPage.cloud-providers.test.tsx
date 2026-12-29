@@ -14,4 +14,17 @@ describe('desktop cloud provider settings', () => {
     expect(atlasKeyInput).not.toContain('disabled');
     vi.unstubAllGlobals();
   });
+
+  it('offers configurable speech recognition and synthesis providers', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null });
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    const { SettingsPage } = await import('./SettingsPage');
+    const html = renderToStaticMarkup(<SettingsPage />);
+
+    expect(html).toContain('Local Whisper');
+    expect(html).toContain('Deepgram');
+    expect(html).toContain('ElevenLabs');
+    expect(html).toContain('large-v3');
+    vi.unstubAllGlobals();
+  });
 });

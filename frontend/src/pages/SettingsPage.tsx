@@ -22,12 +22,16 @@ import { useAppStore, type ThemeMode } from '../lib/store';
 import { authHeaders } from '../lib/api';
 import { deviceTimeZone, listTimeZones, resolveTimeZone, utcOffsetLabel } from '../lib/timezone';
 import {
+  changedSpeechSettings,
   checkHealth,
+  DEFAULT_SPEECH_SETTINGS,
   fetchSpeechHealth,
   fetchTtsHealth,
   getMemoryStats,
   getInferenceSource,
   setInferenceSource,
+  getSpeechSettings,
+  setSpeechSettings,
   getCloudKeyStatus,
   saveCloudKey,
   fetchToolCredentialStatus,
@@ -36,10 +40,17 @@ import {
   isTauri,
   type InferenceSource,
   type MemoryStats,
+  type SpeechSettings,
 } from '../lib/api';
 import { isAutoUpdateDisabled, setAutoUpdateDisabled } from '../components/Desktop/UpdateChecker';
 
 const CLOUD_KEY_STATUS_CHANGED = 'openjarvis-cloud-key-status-changed';
+const DEFAULT_TTS_VOICES: Record<SpeechSettings['tts_backend'], string> = {
+  kokoro: 'bm_george',
+  openai_tts: 'onyx',
+  cartesia: '',
+  elevenlabs: 'JBFqnCBsd6RMkjVDRZzb',
+};
 
 function OllamaModelList() {
   const [models, setModels] = useState<Array<{ name: string; size: number }>>([]);
@@ -368,6 +379,9 @@ export function SettingsPage() {
   const [customEngine, setCustomEngine] = useState('lmstudio');
   const [customKey, setCustomKey] = useState('');
   const [srcMsg, setSrcMsg] = useState('');
+  const [speechSettings, setSpeechSettingsState] = useState<SpeechSettings>(DEFAULT_SPEECH_SETTINGS);
+  const originalSpeechSettings = useRef<SpeechSettings>(DEFAULT_SPEECH_SETTINGS);
+  const [speechMsg, setSpeechMsg] = useState('');
 
   useEffect(() => {
     getInferenceSource().then((s) => {
@@ -376,6 +390,12 @@ export function SettingsPage() {
       if (s.model) setCustomModel(s.model);
       if (s.engine) setCustomEngine(s.engine);
     }).catch(() => {});
+    getSpeechSettings()
+      .then((settings) => {
+        originalSpeechSettings.current = settings;
+        setSpeechSettingsState(settings);
+      })
+      .catch((e) => setSpeechMsg(e?.message ?? 'Could not load speech settings.'));
   }, []);
 
   const saveSource = useCallback(async () => {
@@ -390,6 +410,18 @@ export function SettingsPage() {
       setSrcMsg(e?.message ?? 'Failed to save.');
     }
   }, [srcKind, customHost, customModel, customEngine, customKey]);
+
+  const saveSpeech = useCallback(async () => {
+    try {
+      await setSpeechSettings(
+        changedSpeechSettings(speechSettings, originalSpeechSettings.current),
+      );
+      originalSpeechSettings.current = speechSettings;
+      setSpeechMsg('Saved. Restart OpenUltron to apply.');
+    } catch (e: any) {
+      setSpeechMsg(e?.message ?? 'Failed to save speech settings.');
+    }
+  }, [speechSettings]);
 
   const refreshMemoryStatus = useCallback(async () => {
     const requestId = ++memoryRequestId.current;
@@ -718,6 +750,15 @@ export function SettingsPage() {
             <SettingRow label="OpenRouter" description="Multi-provider routing">
               <ApiKeyInput keyName="OPENROUTER_API_KEY" placeholder="sk-or-..." />
             </SettingRow>
+            <SettingRow label="ElevenLabs" description="API key for higher-quality text-to-speech">
+              <ApiKeyInput keyName="ELEVENLABS_API_KEY" placeholder="ElevenLabs API key" />
+            </SettingRow>
+            <SettingRow label="Cartesia" description="API key for low-latency text-to-speech">
+              <ApiKeyInput keyName="CARTESIA_API_KEY" placeholder="Cartesia API key" />
+            </SettingRow>
+            <SettingRow label="Deepgram" description="API key for cloud speech recognition">
+              <ApiKeyInput keyName="DEEPGRAM_API_KEY" placeholder="Deepgram API key" />
+            </SettingRow>
             <SettingRow label="Atlas Cloud" description="Models routed through Atlas Cloud">
               <ApiKeyInput keyName="ATLASCLOUD_API_KEY" placeholder="Atlas Cloud API key" />
             </SettingRow>
@@ -915,6 +956,128 @@ export function SettingsPage() {
                 />
               </button>
             </SettingRow>
+            <SettingRow
+              label="Recognition provider"
+              description={
+                speechSettings.backend === 'openai'
+                  ? 'Your voice audio is sent to OpenAI for transcription.'
+                  : speechSettings.backend === 'deepgram'
+                    ? 'Your voice audio is sent to Deepgram for transcription.'
+                    : speechSettings.backend === 'auto'
+                      ? 'Automatic prefers local Whisper, but may send your voice audio to configured cloud providers.'
+                      : 'Your voice audio stays on this PC for local transcription.'
+              }
+            >
+              <select
+                value={speechSettings.backend}
+                onChange={(e) => { setSpeechSettingsState((s) => ({ ...s, backend: e.target.value as SpeechSettings['backend'] })); setSpeechMsg(''); }}
+                disabled={!isTauri()}
+                className="text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer w-56"
+                style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}
+              >
+                <option value="auto">Automatic</option>
+                <option value="faster-whisper">Local Whisper</option>
+                <option value="openai">OpenAI Whisper</option>
+                <option value="deepgram">Deepgram</option>
+              </select>
+            </SettingRow>
+            <SettingRow label="Whisper model" description="Larger models are usually more accurate but use more memory and run slower">
+              <select
+                value={speechSettings.model}
+                onChange={(e) => { setSpeechSettingsState((s) => ({ ...s, model: e.target.value as SpeechSettings['model'] })); setSpeechMsg(''); }}
+                disabled={!isTauri() || speechSettings.backend !== 'faster-whisper'}
+                className="text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer w-56"
+                style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}
+              >
+                <option value="tiny">Tiny (fastest)</option>
+                <option value="base">Base</option>
+                <option value="small">Small</option>
+                <option value="medium">Medium</option>
+                <option value="large-v3">Large v3 (most accurate)</option>
+              </select>
+            </SettingRow>
+            <SettingRow label="Recognition language" description="Set German explicitly for better German transcription, or use automatic detection">
+              <select
+                value={speechSettings.language}
+                onChange={(e) => { setSpeechSettingsState((s) => ({ ...s, language: e.target.value as SpeechSettings['language'] })); setSpeechMsg(''); }}
+                disabled={!isTauri()}
+                className="text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer w-56"
+                style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}
+              >
+                <option value="">Automatic detection</option>
+                {speechSettings.language
+                  && !['de', 'en', 'es', 'fr', 'it', 'ja', 'zh'].includes(speechSettings.language)
+                  && <option value={speechSettings.language}>{speechSettings.language} (current)</option>}
+                <option value="de">German</option>
+                <option value="en">English</option>
+                <option value="es">Spanish</option>
+                <option value="fr">French</option>
+                <option value="it">Italian</option>
+                <option value="ja">Japanese</option>
+                <option value="zh">Chinese</option>
+              </select>
+            </SettingRow>
+            <SettingRow
+              label="Speech synthesis provider"
+              description={
+                speechSettings.tts_backend === 'kokoro'
+                  ? 'Speech is synthesized locally on this PC.'
+                  : `Reply text is sent to ${speechSettings.tts_backend === 'openai_tts' ? 'OpenAI' : speechSettings.tts_backend === 'elevenlabs' ? 'ElevenLabs' : 'Cartesia'} to generate speech.`
+              }
+            >
+              <select
+                value={speechSettings.tts_backend}
+                onChange={(e) => {
+                  const backend = e.target.value as SpeechSettings['tts_backend'];
+                  setSpeechSettingsState((s) => ({ ...s, tts_backend: backend, voice_id: DEFAULT_TTS_VOICES[backend] }));
+                  setSpeechMsg('');
+                }}
+                disabled={!isTauri()}
+                className="text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer w-56"
+                style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}
+              >
+                <option value="kokoro">Kokoro (local)</option>
+                <option value="openai_tts">OpenAI TTS</option>
+                <option value="cartesia">Cartesia</option>
+                <option value="elevenlabs">ElevenLabs</option>
+              </select>
+            </SettingRow>
+            <SettingRow label="Voice ID" description="Kokoro: bm_george, bf_emma, af_heart; cloud providers accept their voice IDs">
+              <input
+                type="text"
+                value={speechSettings.voice_id}
+                onChange={(e) => { setSpeechSettingsState((s) => ({ ...s, voice_id: e.target.value })); setSpeechMsg(''); }}
+                disabled={!isTauri()}
+                maxLength={128}
+                className="text-sm px-3 py-1.5 rounded-lg outline-none w-56"
+                style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}
+              />
+            </SettingRow>
+            <SettingRow label="Speaking speed" description={`${speechSettings.voice_speed.toFixed(1)}x`}>
+              <input
+                type="range"
+                min="0.7"
+                max="1.2"
+                step="0.1"
+                value={speechSettings.voice_speed}
+                onChange={(e) => { setSpeechSettingsState((s) => ({ ...s, voice_speed: Number(e.target.value) })); setSpeechMsg(''); }}
+                disabled={!isTauri()}
+                className="w-40 cursor-pointer accent-[var(--color-accent)]"
+              />
+            </SettingRow>
+            <SettingRow label="" description={speechMsg}>
+              <button
+                onClick={() => void saveSpeech()}
+                disabled={!isTauri()}
+                className="text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer disabled:opacity-50"
+                style={{ background: 'var(--color-accent, var(--color-bg-tertiary))', color: '#09090b', border: '1px solid var(--color-border)' }}
+              >
+                Save speech settings
+              </button>
+            </SettingRow>
+            <div className="text-xs px-1" style={{ color: 'var(--color-text-tertiary)' }}>
+              Speech settings and provider API keys apply after restarting OpenUltron.
+            </div>
             <SettingRow label="Voice" description="Backend and voice used for spoken replies">
               <div className="flex items-center gap-2">
                 <span

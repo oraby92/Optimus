@@ -138,3 +138,23 @@ def test_malformed_voice_entries_are_rejected(monkeypatch, payload):
     monkeypatch.setattr(elevenlabs_tts.httpx, "get", Mock(return_value=response))
     with pytest.raises(RuntimeError, match="ElevenLabs request failed"):
         ElevenLabsTTSBackend(api_key=_KEY).available_voices()
+
+
+def test_available_models_returns_tts_models(monkeypatch):
+    response = httpx.Response(
+        200,
+        json=[
+            {
+                "model_id": "eleven_v3",
+                "name": "Eleven v3",
+                "can_do_text_to_speech": True,
+            },
+            {"model_id": "scribe_v1", "name": "Scribe", "can_do_text_to_speech": False},
+        ],
+        request=httpx.Request("GET", "https://api.elevenlabs.io/v1/models"),
+    )
+    monkeypatch.setattr(elevenlabs_tts.httpx, "get", Mock(return_value=response))
+
+    models = ElevenLabsTTSBackend(api_key=_KEY).available_models()
+
+    assert models == [{"model_id": "eleven_v3", "name": "Eleven v3"}]

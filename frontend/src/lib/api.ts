@@ -417,12 +417,12 @@ export interface TtsHealth {
 
 export async function synthesizeSpeech(
   text: string,
-  opts: { voiceId?: string; speed?: number; signal?: AbortSignal } = {},
+  opts: { voiceId?: string; speed?: number; backend?: 'elevenlabs'; model?: string; signal?: AbortSignal } = {},
 ): Promise<Blob> {
   const res = await apiFetch(`/v1/speech/synthesize`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, voice_id: opts.voiceId, speed: opts.speed }),
+    body: JSON.stringify({ text, voice_id: opts.voiceId, speed: opts.speed, backend: opts.backend, model: opts.model }),
     signal: opts.signal,
   });
   if (!res.ok) {
@@ -455,6 +455,124 @@ export async function fetchSpeechHealth(): Promise<SpeechHealth> {
   const res = await apiFetch(`/v1/speech/health`);
   if (!res.ok) return { available: false };
   return res.json();
+}
+
+export interface SpeechSettings {
+  backend: 'auto' | 'faster-whisper' | 'openai' | 'deepgram';
+  model: 'tiny' | 'base' | 'small' | 'medium' | 'large-v3';
+  language: string;
+  tts_backend: 'kokoro' | 'openai_tts' | 'cartesia' | 'elevenlabs';
+  voice_id: string;
+  voice_speed: number;
+}
+
+export function changedSpeechSettings(
+  current: SpeechSettings,
+  original: SpeechSettings,
+): Partial<SpeechSettings> {
+  const changed: Partial<SpeechSettings> = {};
+  if (current.backend !== original.backend) changed.backend = current.backend;
+  if (current.model !== original.model) changed.model = current.model;
+  if (current.language !== original.language) changed.language = current.language;
+  if (current.tts_backend !== original.tts_backend) changed.tts_backend = current.tts_backend;
+  if (current.voice_id !== original.voice_id) changed.voice_id = current.voice_id;
+  if (current.voice_speed !== original.voice_speed) changed.voice_speed = current.voice_speed;
+  return changed;
+}
+
+export const DEFAULT_SPEECH_SETTINGS: SpeechSettings = {
+  backend: 'auto',
+  model: 'base',
+  language: '',
+  tts_backend: 'kokoro',
+  voice_id: 'bm_george',
+  voice_speed: 1,
+};
+
+export async function getSpeechSettings(): Promise<SpeechSettings> {
+  if (isTauri()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      return await invoke<SpeechSettings>('get_speech_settings');
+    } catch (e: any) {
+      throw new Error(e?.message ?? e ?? 'Failed to read speech settings');
+    }
+  }
+  const res = await apiFetch('/v1/speech/settings');
+  if (!res.ok) throw new Error(`Failed to read speech settings: ${res.status}`);
+  return res.json();
+}
+
+export async function setSpeechSettings(settings: Partial<SpeechSettings>): Promise<void> {
+  if (isTauri()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const args: Record<string, unknown> = {};
+      if (settings.backend !== undefined) args.backend = settings.backend;
+      if (settings.model !== undefined) args.model = settings.model;
+      if (settings.language !== undefined) args.language = settings.language;
+      if (settings.tts_backend !== undefined) args.ttsBackend = settings.tts_backend;
+      if (settings.voice_id !== undefined) args.voiceId = settings.voice_id;
+      if (settings.voice_speed !== undefined) args.voiceSpeed = settings.voice_speed;
+      await invoke<void>('set_speech_settings', args);
+    } catch (e: any) {
+      throw new Error(e?.message ?? e ?? 'Failed to save speech settings');
+    }
+    return;
+  }
+  const res = await apiFetch('/v1/speech/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(settings),
+  });
+  if (!res.ok) throw new Error(`Failed to save speech settings: ${res.status}`);
+}
+
+export async function getElevenLabsKeyStatus(): Promise<boolean> {
+  if (isTauri()) return !!(await getCloudKeyStatus()).ELEVENLABS_API_KEY;
+  const res = await apiFetch('/v1/speech/elevenlabs/status');
+  if (!res.ok) throw new Error(`Failed to read ElevenLabs key status: ${res.status}`);
+  const data = await res.json();
+  return data.configured === true;
+}
+
+export interface ElevenLabsCatalog {
+  voices: Array<{ voice_id: string; name: string }>;
+  models: Array<{ model_id: string; name: string }>;
+}
+
+export async function getElevenLabsCatalog(): Promise<ElevenLabsCatalog> {
+  const res = await apiFetch('/v1/speech/elevenlabs/catalog');
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const body = await res.json();
+      detail = typeof body.detail === 'string' ? body.detail : '';
+    } catch {
+      // Keep the status-only message below when the body is not JSON.
+    }
+    throw new Error(detail || `ElevenLabs connection failed: ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function saveElevenLabsApiKey(apiKey: string): Promise<void> {
+  if (isTauri()) return saveCloudKey('ELEVENLABS_API_KEY', apiKey);
+  const res = await apiFetch('/v1/speech/elevenlabs/key', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ api_key: apiKey }),
+  });
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const body = await res.json();
+      detail = typeof body.detail === 'string' ? body.detail : '';
+    } catch {
+      // Keep the status-only message below when the body is not JSON.
+    }
+    throw new Error(detail || `Failed to save ElevenLabs API key: ${res.status}`);
+  }
 }
 
 // ---------------------------------------------------------------------------

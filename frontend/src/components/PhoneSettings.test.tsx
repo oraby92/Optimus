@@ -9,7 +9,7 @@ import { NOTES } from '../lib/releaseNotes';
 
 type Props = Parameters<typeof PhoneSettings>[0];
 const settings: Props['settings'] = {
-  accent: 'ultron', ears: 'browser', lang: 'en-IN', engine: 'ultron', browserVoice: '', kokoroVoice: 'bf_emma', rate: 1, model: 'ultron-free',
+  accent: 'ultron', ears: 'browser', lang: 'en-IN', engine: 'ultron', browserVoice: '', kokoroVoice: 'bf_emma', elevenLabsVoiceId: 'JBFqnCBsd6RMkjVDRZzb', elevenLabsModel: 'eleven_multilingual_v2', rate: 1, model: 'ultron-free',
   replyStyle: 'short', callMe: 'sir', creator: '', autoListen: false, wakeWord: true, sensitivity: 3, pauseMs: 1600, bargeIn: true, look: 'orb', orb: 'neural',
 };
 const quiet: Props['updates'] = { mine: '1.0.6', update: null, step: 'none', percent: 0, error: '', open: false, close: vi.fn(), go: vi.fn(), show: vi.fn(), check: vi.fn() };
@@ -49,7 +49,7 @@ it('keeps every setting reachable', () => {
     ['pc', ['Standalone', 'Linked to my PC']],
     ['pc', ['Your PC answers with'], linked],
     ['voice', ['Language you speak', 'Male', 'Female', 'Speaking speed', 'Say “Ultron” to start']],
-    ['voice', ['Voice engine', 'Emma'], linked],
+    ['voice', ['Voice engine', 'ElevenLabs', 'Emma', 'Speech models', 'Whisper model'], linked],
     ['talk', ['Replies', 'Ultron calls you', 'Who made it']],
     ['talk', ['ADHD mode'], linked],
     ['look', ['Neural orb', 'Web orb', 'Humanoid', 'aria-label="Violet"']],
@@ -59,6 +59,24 @@ it('keeps every setting reachable', () => {
   ];
   for (const [page, texts, more] of on) for (const t of texts) expect(html(page, more), page).toContain(t);
   expect(html('talk')).not.toContain('ADHD');
+});
+
+it('shows model choices and the ElevenLabs connection on the Ultron voice page', () => {
+  const elevenLabsSettings = { ...settings, engine: 'elevenlabs' as const };
+  const voice = html('voice', { settings: elevenLabsSettings, linked: true });
+  expect(voice).toContain('Recognition provider');
+  expect(voice).toContain('Whisper model');
+  expect(voice).toContain('Large v3 (most accurate)');
+  expect(voice).toContain('ElevenLabs voice ID');
+  expect(voice).toContain('ElevenLabs API key');
+  expect(voice).toContain('ElevenLabs model');
+  expect(voice).toContain('Test connection and load voices');
+  expect(voice).toContain('Reply text is sent to ElevenLabs to generate speech.');
+});
+
+it('only shows PC speech settings when the phone is linked', () => {
+  expect(html('voice')).not.toContain('Speech models');
+  expect(html('voice', { linked: true })).toContain('Speech models');
 });
 
 it('goes back one page at a time', () => {

@@ -139,6 +139,10 @@ curl -fsS http://127.0.0.1:8000/health
 
   Then open `http://localhost:5173/ultron`.
 
+### Configure speech models and ElevenLabs
+
+In `/ultron`, open **Settings > Voice and language** to choose a speech-to-text provider and Whisper model. For ElevenLabs text-to-speech, select ElevenLabs, save your API key, then choose **Test connection and load voices**. After the connection succeeds, select a voice and TTS model from your account's catalog. The key is stored by the server and is not saved in browser local storage.
+
 ---
 
 ## Fix a problem

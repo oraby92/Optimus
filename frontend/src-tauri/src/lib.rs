@@ -188,6 +188,13 @@ fn home_dir() -> String {
         .unwrap_or_default()
 }
 
+fn openjarvis_home_dir() -> std::path::PathBuf {
+    std::env::var_os("OPENJARVIS_HOME")
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(home_dir()).join(".openjarvis"))
+}
+
 /// Resolve full path to a binary by checking common locations.
 /// macOS .app bundles don't inherit the shell PATH, so we probe manually.
 fn resolve_bin(name: &str) -> String {
@@ -2192,15 +2199,15 @@ const MANAGED_CLOUD_KEY_NAMES: &[&str] = &[
     "OPENROUTER_API_KEY",
     "ATLASCLOUD_API_KEY",
     "MINIMAX_API_KEY",
+    "ELEVENLABS_API_KEY",
+    "CARTESIA_API_KEY",
+    "DEEPGRAM_API_KEY",
     "TAVILY_API_KEY",
 ];
 
 /// Legacy path used by older desktop builds. New saves never write here.
 fn legacy_cloud_keys_path() -> std::path::PathBuf {
-    let home = home_dir();
-    std::path::PathBuf::from(home)
-        .join(".openjarvis")
-        .join("cloud-keys.env")
+    openjarvis_home_dir().join("cloud-keys.env")
 }
 
 fn validate_cloud_key_name(key_name: &str) -> Result<(), String> {
@@ -2261,7 +2268,8 @@ fn managed_cloud_key_names() -> Vec<String> {
 
 fn secure_store_get(key_name: &str) -> Result<Option<String>, String> {
     validate_cloud_key_name(key_name)?;
-    let entry = keyring::Entry::new(SECURE_KEY_SERVICE, key_name).map_err(|err| {
+    let service = secure_key_service();
+    let entry = keyring::Entry::new(&service, key_name).map_err(|err| {
         format!(
             "Failed to open secure key storage for {}: {}",
             key_name, err
@@ -2279,7 +2287,8 @@ fn secure_store_get(key_name: &str) -> Result<Option<String>, String> {
 
 fn secure_store_set(key_name: &str, key_value: &str) -> Result<(), String> {
     validate_cloud_key_name(key_name)?;
-    let entry = keyring::Entry::new(SECURE_KEY_SERVICE, key_name).map_err(|err| {
+    let service = secure_key_service();
+    let entry = keyring::Entry::new(&service, key_name).map_err(|err| {
         format!(
             "Failed to open secure key storage for {}: {}",
             key_name, err
@@ -2298,6 +2307,14 @@ fn secure_store_set(key_name: &str, key_value: &str) -> Result<(), String> {
     entry
         .set_password(key_value)
         .map_err(|err| format!("Failed to save {} in secure key storage: {}", key_name, err))
+}
+
+fn secure_key_service() -> String {
+    if std::env::var_os("OPENJARVIS_HOME").is_some() {
+        format!("{SECURE_KEY_SERVICE} (isolated)")
+    } else {
+        SECURE_KEY_SERVICE.to_string()
+    }
 }
 
 trait InferenceCredentialStore: Send + Sync {
@@ -2482,6 +2499,73 @@ async fn get_inference_source() -> Result<InferenceConfig, String> {
     Ok(read_inference_config())
 }
 
+#[derive(serde::Serialize)]
+struct SpeechSettings {
+    backend: String,
+    model: String,
+    language: String,
+    tts_backend: String,
+    voice_id: String,
+    voice_speed: f64,
+}
+
+impl Default for SpeechSettings {
+    fn default() -> Self {
+        Self {
+            backend: "auto".into(),
+            model: "base".into(),
+            language: String::new(),
+            tts_backend: "kokoro".into(),
+            voice_id: "bm_george".into(),
+            voice_speed: 1.0,
+        }
+    }
+}
+
+/// Return the current speech settings without exposing any provider credentials.
+#[tauri::command]
+async fn get_speech_settings() -> Result<SpeechSettings, String> {
+    let path = user_config_path();
+    match std::fs::read_to_string(path) {
+        Ok(contents) => speech_settings_from_toml(&contents),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(SpeechSettings::default()),
+        Err(err) => Err(format!("Failed to read speech settings: {}", err)),
+    }
+}
+
+/// Persist speech provider, model, language, voice, and speed preferences.
+#[tauri::command]
+async fn set_speech_settings(
+    backend: Option<String>,
+    model: Option<String>,
+    language: Option<String>,
+    tts_backend: Option<String>,
+    voice_id: Option<String>,
+    voice_speed: Option<f64>,
+) -> Result<(), String> {
+    let path = user_config_path();
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(format!("Failed to read config.toml: {}", err)),
+    };
+    let settings = merge_speech_settings(
+        speech_settings_from_toml(&existing)?,
+        backend,
+        model,
+        language,
+        tts_backend,
+        voice_id,
+        voice_speed,
+    )?;
+    let updated = upsert_speech_settings(&existing, &settings)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("Failed to create config directory: {}", err))?;
+    }
+    std::fs::write(&path, updated).map_err(|err| format!("Failed to write config.toml: {}", err))
+}
+
 /// Persist the chosen inference source. `host` is normalized to a bare base
 /// URL. For custom endpoints, an optional API key is stored in secure desktop
 /// storage under `<ENGINE>_API_KEY`. Applies on next app launch.
@@ -2596,9 +2680,7 @@ fn legacy_config_is_confirmed() -> bool {
 
 /// Path to the inference-source config (~/.openjarvis/inference.json).
 fn inference_config_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(home_dir())
-        .join(".openjarvis")
-        .join("inference.json")
+    openjarvis_home_dir().join("inference.json")
 }
 
 fn remove_inference_config_at(path: &std::path::Path) -> Result<(), String> {
@@ -2920,14 +3002,107 @@ fn upsert_engine_host(existing: &str, engine: &str, host: &str) -> Result<String
     Ok(doc.to_string())
 }
 
+fn user_config_path() -> std::path::PathBuf {
+    openjarvis_home_dir().join("config.toml")
+}
+
+fn speech_settings_from_toml(existing: &str) -> Result<SpeechSettings, String> {
+    let doc = existing
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|err| format!("Invalid config.toml: {}", err))?;
+    let section = doc.get("speech");
+    let string_value = |key: &str, default: &str| {
+        section
+            .and_then(|table| table.get(key))
+            .and_then(|item| item.as_str())
+            .unwrap_or(default)
+            .to_string()
+    };
+    let voice_speed = section
+        .and_then(|table| table.get("voice_speed"))
+        .and_then(|item| item.as_float())
+        .or_else(|| {
+            section
+                .and_then(|table| table.get("voice_speed"))
+                .and_then(|item| item.as_integer())
+                .map(|value| value as f64)
+        })
+        .unwrap_or(1.0);
+
+    Ok(SpeechSettings {
+        backend: string_value("backend", "auto"),
+        model: string_value("model", "base"),
+        language: string_value("language", ""),
+        tts_backend: string_value("tts_backend", "kokoro"),
+        voice_id: string_value("voice_id", "bm_george"),
+        voice_speed,
+    })
+}
+
+fn validate_speech_settings(settings: &SpeechSettings) -> Result<(), String> {
+    if !["auto", "faster-whisper", "openai", "deepgram"].contains(&settings.backend.as_str()) {
+        return Err("Unsupported speech recognition provider.".into());
+    }
+    if !["tiny", "base", "small", "medium", "large-v3"].contains(&settings.model.as_str()) {
+        return Err("Unsupported speech recognition model.".into());
+    }
+    if settings.language.len() > 32 {
+        return Err("Speech language must be 32 characters or fewer.".into());
+    }
+    if !["kokoro", "openai_tts", "cartesia", "elevenlabs"].contains(&settings.tts_backend.as_str())
+    {
+        return Err("Unsupported text-to-speech provider.".into());
+    }
+    if settings.voice_id.len() > 128 {
+        return Err("Voice ID must be 128 characters or fewer.".into());
+    }
+    if !settings.voice_speed.is_finite() || !(0.5..=2.0).contains(&settings.voice_speed) {
+        return Err("Voice speed must be between 0.5 and 2.0.".into());
+    }
+    Ok(())
+}
+
+fn merge_speech_settings(
+    current: SpeechSettings,
+    backend: Option<String>,
+    model: Option<String>,
+    language: Option<String>,
+    tts_backend: Option<String>,
+    voice_id: Option<String>,
+    voice_speed: Option<f64>,
+) -> Result<SpeechSettings, String> {
+    let settings = SpeechSettings {
+        backend: backend.unwrap_or(current.backend),
+        model: model.unwrap_or(current.model),
+        language: language.unwrap_or(current.language),
+        tts_backend: tts_backend.unwrap_or(current.tts_backend),
+        voice_id: voice_id.unwrap_or(current.voice_id),
+        voice_speed: voice_speed.unwrap_or(current.voice_speed),
+    };
+    validate_speech_settings(&settings)?;
+    Ok(settings)
+}
+
+fn upsert_speech_settings(existing: &str, settings: &SpeechSettings) -> Result<String, String> {
+    validate_speech_settings(settings)?;
+    let mut doc = existing
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|err| format!("Invalid config.toml: {}", err))?;
+    doc["speech"]["backend"] = toml_edit::value(settings.backend.as_str());
+    doc["speech"]["model"] = toml_edit::value(settings.model.as_str());
+    doc["speech"]["language"] = toml_edit::value(settings.language.as_str());
+    doc["speech"]["tts_backend"] = toml_edit::value(settings.tts_backend.as_str());
+    doc["speech"]["voice_id"] = toml_edit::value(settings.voice_id.as_str());
+    doc["speech"]["voice_speed"] = toml_edit::value(settings.voice_speed);
+    Ok(doc.to_string())
+}
+
 /// Write the custom-endpoint host into ~/.openjarvis/config.toml so
 /// `ultron serve` (which reads that file via load_config) points at it.
 /// The `<ENGINE>_HOST` env var is unreliable — it is shadowed by the engine's
 /// non-empty default host in the Python layer — so config.toml is the override.
 fn set_engine_host_in_config(engine: &str, host: &str) -> Result<(), String> {
-    let path = std::path::PathBuf::from(home_dir())
-        .join(".openjarvis")
-        .join("config.toml");
+    let path = user_config_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -3014,9 +3189,7 @@ mod native_overlay {
     // ------------------------------------------------------------------
 
     fn conversation_path() -> std::path::PathBuf {
-        std::path::PathBuf::from(super::home_dir())
-            .join(".openjarvis")
-            .join("overlay-conversation.json")
+        super::openjarvis_home_dir().join("overlay-conversation.json")
     }
 
     pub fn load_conversation() -> String {
@@ -3501,6 +3674,8 @@ pub fn run() {
             get_cloud_key_status,
             get_inference_source,
             set_inference_source,
+            get_speech_settings,
+            set_speech_settings,
             toggle_overlay,
             hide_overlay,
             get_overlay_conversation,
@@ -3529,22 +3704,86 @@ mod tests {
         boot_plan, default_local_model, discard_pending_inference_setup_at,
         format_extension_import_failure, format_missing_rust_toolchain, format_port_unavailable,
         format_uv_sync_failure, format_uv_sync_spawn_error, managed_cloud_key_names,
-        matching_installed_model, model_names_match, normalize_host,
+        matching_installed_model, merge_speech_settings, model_names_match, normalize_host,
         parse_configured_inference_config, parse_ollama_model_names,
         persist_confirmed_inference_config_at, preferred_installed_model,
         project_root_near_executable, reload_cloud_keys_for_owned_backend_at,
-        should_persist_resolved_model, spawn_owned_child, stage_pending_inference_config_at,
-        startup_installed_model, upsert_engine_host, uv_sync_stderr_tail, BackendManager,
+        should_persist_resolved_model, spawn_owned_child, speech_settings_from_toml,
+        stage_pending_inference_config_at, startup_installed_model, upsert_engine_host,
+        upsert_speech_settings, uv_sync_stderr_tail, validate_speech_settings, BackendManager,
         InferenceConfig, InferenceCredentialStore, PendingInferenceRollback, SetupStatus,
-        SourceKind, DESKTOP_UV_SYNC_COMMAND, PENDING_INFERENCE_API_KEY,
+        SourceKind, SpeechSettings, DESKTOP_UV_SYNC_COMMAND, PENDING_INFERENCE_API_KEY,
     };
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Mutex as StdMutex;
 
     #[test]
-    fn atlas_cloud_key_is_loaded_with_managed_desktop_keys() {
+    fn desktop_cloud_and_speech_keys_are_managed() {
         assert!(managed_cloud_key_names().contains(&"ATLASCLOUD_API_KEY".to_string()));
+        assert!(managed_cloud_key_names().contains(&"ELEVENLABS_API_KEY".to_string()));
+        assert!(managed_cloud_key_names().contains(&"CARTESIA_API_KEY".to_string()));
+        assert!(managed_cloud_key_names().contains(&"DEEPGRAM_API_KEY".to_string()));
+    }
+
+    #[test]
+    fn speech_settings_round_trip_and_preserve_other_config() {
+        let settings = SpeechSettings {
+            backend: "faster-whisper".into(),
+            model: "large-v3".into(),
+            language: "de".into(),
+            tts_backend: "elevenlabs".into(),
+            voice_id: "voice-id".into(),
+            voice_speed: 1.1,
+        };
+        let updated =
+            upsert_speech_settings("[intelligence]\ndefault_model = \"keep-me\"\n", &settings)
+                .unwrap();
+        let loaded = speech_settings_from_toml(&updated).unwrap();
+
+        assert_eq!(loaded.backend, "faster-whisper");
+        assert_eq!(loaded.model, "large-v3");
+        assert_eq!(loaded.language, "de");
+        assert_eq!(loaded.tts_backend, "elevenlabs");
+        assert_eq!(loaded.voice_id, "voice-id");
+        assert_eq!(loaded.voice_speed, 1.1);
+        assert!(updated.contains("default_model = \"keep-me\""));
+    }
+
+    #[test]
+    fn speech_settings_patch_preserves_legacy_language_and_speed() {
+        let current = SpeechSettings {
+            language: "hi".into(),
+            voice_speed: 1.5,
+            ..SpeechSettings::default()
+        };
+        let unchanged =
+            merge_speech_settings(current, None, None, None, None, None, None).unwrap();
+
+        assert_eq!(unchanged.language, "hi");
+        assert_eq!(unchanged.voice_speed, 1.5);
+
+        let updated = merge_speech_settings(
+            unchanged,
+            None,
+            None,
+            Some("pt-BR".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(updated.language, "pt-BR");
+        assert_eq!(updated.voice_speed, 1.5);
+    }
+
+    #[test]
+    fn speech_settings_reject_unsupported_values() {
+        let settings = SpeechSettings {
+            backend: "unknown".into(),
+            ..SpeechSettings::default()
+        };
+        assert!(validate_speech_settings(&settings).is_err());
     }
 
     #[derive(Default)]

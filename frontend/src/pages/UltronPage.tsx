@@ -22,6 +22,7 @@ import { UltronTour, VOICE } from '../components/UltronTour';
 import { PhoneHud, PilotAbout, PilotButton, useBack, type PilotCard, type Sheet } from '../components/PhoneHud';
 import { notesSeen, unseenNotes, type Notes } from '../lib/releaseNotes';
 import { PhoneSettings, pageBefore, WhatsNew, type SettingsPage } from '../components/PhoneSettings';
+import { SpeechSettingsPanel } from '../components/SpeechSettingsPanel';
 import { UpdateSheet, useUpdate } from '../components/PhoneUpdate';
 import { LinkQr, PhoneScan } from '../components/PhoneLink';
 import { PhoneSetup, type SetupStep } from '../components/PhoneSetup';
@@ -85,9 +86,11 @@ export type Settings = {
   accent: Accent;
   ears: 'browser' | 'whisper'; // browser = Edge/Chrome cloud recognition, live + fast
   lang: 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN' | 'pt-BR' | 'es-ES' | 'it-IT';
-  engine: 'ultron' | 'browser' | 'kokoro';
+  engine: 'ultron' | 'browser' | 'kokoro' | 'elevenlabs';
   browserVoice: string; // '' = best British voice available
   kokoroVoice: string;
+  elevenLabsVoiceId: string;
+  elevenLabsModel: string;
   rate: number;
   model: 'ultron-free' | 'qwen3.5:2b';
   replyStyle: 'short' | 'detailed';
@@ -109,6 +112,8 @@ const DEFAULTS: Settings = {
   engine: 'ultron',
   browserVoice: '',
   kokoroVoice: 'bm_george',
+  elevenLabsVoiceId: 'JBFqnCBsd6RMkjVDRZzb',
+  elevenLabsModel: 'eleven_multilingual_v2',
   rate: 1.05,
   model: 'ultron-free',
   replyStyle: 'short',
@@ -1185,8 +1190,14 @@ export function UltronPage() {
         const clean = cleanForSpeech(sentence, s.creator);
         if (!/[a-z0-9\u0900-\u097f]/i.test(clean)) return; // Hindi-only sentences are speech too
         const audio =
-          engine === 'kokoro'
-            ? synthesizeSpeech(clean, { voiceId: s.kokoroVoice, speed: s.rate, signal: abort.signal }).catch(() => null)
+          engine === 'kokoro' || engine === 'elevenlabs'
+            ? synthesizeSpeech(clean, {
+                voiceId: engine === 'elevenlabs' ? s.elevenLabsVoiceId : s.kokoroVoice,
+                speed: s.rate,
+                backend: engine === 'elevenlabs' ? 'elevenlabs' : undefined,
+                model: engine === 'elevenlabs' ? s.elevenLabsModel : undefined,
+                signal: abort.signal,
+              }).catch(() => null)
             : engine === 'ultron'
               ? ultronSpeech(clean, abort.signal).catch(() => null)
               : null;
@@ -1439,7 +1450,12 @@ export function UltronPage() {
         if (s.engine !== 'browser') {
           const blob = await (s.engine === 'ultron'
             ? ultronSpeech(part)
-            : synthesizeSpeech(part, { voiceId: s.kokoroVoice, speed: s.rate })).catch(() => null);
+            : synthesizeSpeech(part, {
+                voiceId: s.engine === 'elevenlabs' ? s.elevenLabsVoiceId : s.kokoroVoice,
+                speed: s.rate,
+                backend: s.engine === 'elevenlabs' ? 'elevenlabs' : undefined,
+                model: s.engine === 'elevenlabs' ? s.elevenLabsModel : undefined,
+              })).catch(() => null);
           if (blob) await playKokoro(blob, runId);
           else await playBrowser(part, runId);
         } else await playBrowser(part, runId);
@@ -2263,7 +2279,7 @@ export function UltronPage() {
             <dt>Ears</dt>
             <dd>{settings.ears === 'browser' ? `Browser · ${settings.lang}` : 'Whisper · local'}</dd>
             <dt>Voice</dt>
-            <dd>{settings.engine === 'ultron' ? 'Ultron' : settings.engine === 'browser' ? pickBrowserVoice(settings.browserVoice)?.name.replace(/^Microsoft /, '') || 'Browser' : `Kokoro · ${settings.kokoroVoice}`}</dd>
+            <dd>{settings.engine === 'ultron' ? 'Ultron' : settings.engine === 'browser' ? pickBrowserVoice(settings.browserVoice)?.name.replace(/^Microsoft /, '') || 'Browser' : settings.engine === 'elevenlabs' ? `ElevenLabs · ${settings.elevenLabsVoiceId}` : `Kokoro · ${settings.kokoroVoice}`}</dd>
             <dt>Uptime</dt>
             <dd>{stats ? uptime(stats.uptime_s) : 'connecting…'}</dd>
           </dl>
@@ -2599,6 +2615,7 @@ export function UltronPage() {
                   <option value="ultron">Ultron (deep, metallic)</option>
                   {HAS_BROWSER_VOICE && <option value="browser">Instant (browser neural voices)</option>}
                   <option value="kokoro">Kokoro (local, ~3 s per sentence)</option>
+                  <option value="elevenlabs">ElevenLabs (natural cloud voice)</option>
                 </select>
               </Tip>
             </label>
@@ -2617,7 +2634,7 @@ export function UltronPage() {
                     ))}
                 </select>
               </label>
-            ) : (
+            ) : settings.engine === 'elevenlabs' ? null : (
               <label>
                 Voice
                 <select value={settings.kokoroVoice} onChange={(e) => update({ kokoroVoice: e.target.value })}>
@@ -2629,6 +2646,13 @@ export function UltronPage() {
                 </select>
               </label>
             )}
+            <SpeechSettingsPanel
+              engine={settings.engine}
+              elevenLabsVoiceId={settings.elevenLabsVoiceId}
+              onElevenLabsVoiceIdChange={(elevenLabsVoiceId) => update({ elevenLabsVoiceId })}
+              elevenLabsModel={settings.elevenLabsModel}
+              onElevenLabsModelChange={(elevenLabsModel) => update({ elevenLabsModel })}
+            />
 
             <label>
               Speaking speed <output>{settings.rate.toFixed(2)}×</output>

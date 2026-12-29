@@ -87,6 +87,42 @@ def _voice_ids(response: httpx.Response) -> List[str]:
     return [voice["voice_id"] for voice in voices]
 
 
+def _voice_catalog(response: httpx.Response) -> List[dict[str, str]]:
+    payload = response.json()
+    voices = payload.get("voices", []) if isinstance(payload, dict) else None
+    if not isinstance(voices, list):
+        raise ValueError("Invalid voice list")
+    result = []
+    for voice in voices:
+        if (
+            not isinstance(voice, dict)
+            or not isinstance(voice.get("voice_id"), str)
+            or not isinstance(voice.get("name"), str)
+        ):
+            raise ValueError("Invalid voice list")
+        result.append({"voice_id": voice["voice_id"], "name": voice["name"]})
+    return result
+
+
+def _tts_models(response: httpx.Response) -> List[dict[str, str]]:
+    payload = response.json()
+    models = payload.get("models") if isinstance(payload, dict) else payload
+    if not isinstance(models, list):
+        raise ValueError("Invalid model list")
+    result = []
+    for model in models:
+        if not isinstance(model, dict):
+            raise ValueError("Invalid model list")
+        if model.get("can_do_text_to_speech") is False:
+            continue
+        model_id = model.get("model_id")
+        name = model.get("name")
+        if not isinstance(model_id, str) or not isinstance(name, str):
+            raise ValueError("Invalid model list")
+        result.append({"model_id": model_id, "name": name})
+    return result
+
+
 def _pcm_to_wav(pcm: bytes, sample_rate: int = _PCM_SAMPLE_RATE) -> bytes:
     """Wrap raw 16-bit mono PCM in a WAV container."""
     buf = io.BytesIO()
@@ -187,6 +223,28 @@ class ElevenLabsTTSBackend(TTSBackend):
             "/voices",
             self._api_key,
             _voice_ids,
+            timeout=30.0,
+        )
+
+    def voice_catalog(self) -> List[dict[str, str]]:
+        if not self._api_key:
+            return []
+        return _request(
+            httpx.get,
+            "/voices",
+            self._api_key,
+            _voice_catalog,
+            timeout=30.0,
+        )
+
+    def available_models(self) -> List[dict[str, str]]:
+        if not self._api_key:
+            return []
+        return _request(
+            httpx.get,
+            "/models",
+            self._api_key,
+            _tts_models,
             timeout=30.0,
         )
 
