@@ -18,6 +18,8 @@ import { shouldAutoStartMic, transcriptStandbyHint } from '../lib/handsFree';
 import { useSupporter } from '../lib/early';
 import { checkKey, saveKey } from '../lib/license';
 import { NeuralOrb } from '../lib/neuralOrb';
+import { CORES, coreColours } from '../lib/visuals/cores';
+import type { VisualFrame, VisualPhase } from '../lib/visuals/types';
 import { UltronTour, VOICE } from '../components/UltronTour';
 import { PhoneHud, PilotAbout, PilotButton, useBack, type PilotCard, type Sheet } from '../components/PhoneHud';
 import { notesSeen, unseenNotes, type Notes } from '../lib/releaseNotes';
@@ -81,6 +83,15 @@ const KOKORO_VOICES = [
 /** "bm_george": the second letter says male or female. Android's own voice follows it. */
 const isMaleVoice = (id: string) => id[1] === 'm';
 
+// The orb styles Settings offers. Anything else saved (an older build's humanoid) is dropped.
+const ORB_STYLES = ['neural', 'classic', 'pulse', 'lattice'] as const;
+type OrbStyle = (typeof ORB_STYLES)[number];
+// /ultron?orbdemo drives the Canvas 2D cores too: each tour state as the phase a core knows.
+const TOUR_PHASE: Record<OrbState, VisualPhase> = {
+  idle: 'idle', wake: 'listening', listen: 'listening', easy: 'thinking', normal: 'thinking',
+  hard: 'thinking', tool: 'thinking', speak: 'speaking', success: 'idle', error: 'idle',
+};
+
 export type Settings = {
   accent: Accent;
   ears: 'browser' | 'whisper'; // browser = Edge/Chrome cloud recognition, live + fast
@@ -99,7 +110,7 @@ export type Settings = {
   pauseMs: number; // silence that ends your sentence
   bargeIn: boolean; // talking while Ultron speaks interrupts it
   look: Look; // phone: what Ultron opens with; by voice or the button it changes until you close it
-  orb: 'neural' | 'classic'; // neural = v3 particle orb (WebGL), classic = filament web
+  orb: OrbStyle; // neural = v3 particle orb (WebGL), classic = filament web, the rest are Canvas 2D cores (lib/visuals/cores.ts)
 };
 
 const DEFAULTS: Settings = {
@@ -166,7 +177,7 @@ function loadSettings(): Settings {
     // Ultron -> Ultron: move old saved settings onto Ultron's voice and colour once.
     if (saved.ultron !== 2) Object.assign(saved, { ultron: 2, engine: 'ultron', accent: 'ultron' });
     // An older build saved the humanoid as an orb style; it is a separate look now.
-    if (saved.orb !== 'neural' && saved.orb !== 'classic') delete saved.orb;
+    if (!ORB_STYLES.includes(saved.orb)) delete saved.orb;
     // Phone, once: everyone starts with the neural orb, then chooses their own default in Settings.
     if (onPhone() && !saved.look) Object.assign(saved, { look: 'orb', orb: 'neural' });
     if (!HAS_BROWSER_VOICE && !onNativePhone() && saved.engine === 'browser') saved.engine = 'ultron'; // it would be silent
@@ -1809,7 +1820,13 @@ export function UltronPage() {
     const orb = settingsRef.current.orb === 'neural' ? NeuralOrb.create(canvas) : null;
     const g = orb ? null : canvas.getContext('2d');
     const buf = new Float32Array(1024);
-    const mesh = orb ? null : makeMesh();
+    // The Canvas 2D cores (Settings -> Core); none of them needs WebGL.
+    const coreSpec = CORES.find((c) => c.id === settingsRef.current.orb);
+    const core = coreSpec && g ? coreSpec.create(g) : null;
+    const mesh = orb || core ? null : makeMesh();
+    const vf: VisualFrame = { t: 0, dt: 0, phase: 'idle', level: 0, accent: [0, 0, 0], deep: [0, 0, 0], hot: [0, 0, 0], reduced: false };
+    let coreSized = -1;
+    let coreHex = '';
     const orbParams = new OrbParams();
     const orbDemo = new URLSearchParams(window.location.search).has('orbdemo'); // tour of every state
     let orbState: OrbState = 'idle';
@@ -1887,6 +1904,29 @@ export function UltronPage() {
         canvas.width = canvas.height = Math.round(size * dpr);
       }
 
+      if (core) {
+        // A hidden tab still listens (the worker ticker calls this), but a core draws nothing there.
+        if (document.hidden || lookRef.current === 'humanoid') return;
+        const tour = orbDemo ? demoFrame(t / 1000) : null;
+        vf.dt = lastT ? Math.min(0.1, (t - lastT) / 1000) : 0;
+        lastT = t;
+        vf.t = t / 1000;
+        vf.phase = tour ? TOUR_PHASE[tour.state] : p;
+        vf.level = tour ? Math.max(tour.amp, tour.listen) : Math.min(1, lvl);
+        // prefers-reduced-motion: the cores move about a third as much and stop pulsing with the voice.
+        vf.reduced = reducedQ.matches;
+        const hex = ACCENTS[settingsRef.current.accent].c;
+        if (hex !== coreHex) {
+          coreHex = hex;
+          Object.assign(vf, coreColours(hex));
+        }
+        if (canvas.width !== coreSized) {
+          coreSized = canvas.width;
+          core.resize(size, size, dpr);
+        }
+        core.draw(vf);
+        return;
+      }
       if (orb && lookRef.current !== 'humanoid') {
         const o = orbRef.current;
         const tour = orbDemo ? demoFrame(t / 1000) : null;
@@ -1943,6 +1983,7 @@ export function UltronPage() {
       ticker.terminate();
       cancelAnimationFrame(raf);
       orb?.dispose();
+      core?.dispose();
     };
   }, [finishUtterance, stopEars, transcribe, settings.orb, orbRun]);
 
@@ -2551,10 +2592,13 @@ export function UltronPage() {
 
             <label>
               <span>Core</span>
-              <Tip text="The orb renderer. Neural orb is the WebGL particle cloud; Classic web is lighter and needs no WebGL.">
+              <Tip text="The orb renderer. Neural orb is the WebGL particle cloud. Classic web, Pulse rings and Lattice draw with Canvas 2D and need no WebGL.">
                 <select value={settings.orb} onChange={(e) => update({ orb: e.target.value as Settings['orb'] })}>
                   <option value="neural">Neural orb (red dust cloud, reacts to every state)</option>
                   <option value="classic">Classic web (lighter, no WebGL)</option>
+                  {CORES.map((c) => (
+                    <option key={c.id} value={c.id} title={c.hint}>{c.label} (no WebGL)</option>
+                  ))}
                 </select>
               </Tip>
             </label>
