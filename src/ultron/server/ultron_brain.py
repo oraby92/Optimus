@@ -41,6 +41,7 @@ from ultron.first_run import (
     ollama_host,
     ollama_models,
 )
+from ultron.server import brain_settings
 from ultron.server.cloud_router import _int_env
 from ultron.server.ultron_safety import log_action, recent_actions, redact
 
@@ -156,7 +157,7 @@ class _ReasoningEffortRefused(Exception):
 
 def _endpoint(model: str) -> tuple[str, dict[str, str], str]:
     """(chat URL, headers, model): OmniRoute, or the provider ULTRON_PROVIDER names."""
-    name = os.environ.get("ULTRON_PROVIDER", "").strip().lower()
+    name = current_provider()
     if name not in PROVIDERS:
         key = os.environ.get("OMNIROUTE_API_KEY", "").strip()
         headers = {"Authorization": f"Bearer {key}"} if key else {}
@@ -164,7 +165,9 @@ def _endpoint(model: str) -> tuple[str, dict[str, str], str]:
     from ultron.server.cloud_router import _load_keys
 
     base, key_name, default = PROVIDERS[name]
-    base = os.environ.get("ULTRON_API_BASE", base).rstrip("/")
+    base = (
+        brain_settings.get("api_base") or os.environ.get("ULTRON_API_BASE", base)
+    ).rstrip("/")
     key = os.environ.get(key_name) or _load_keys().get(key_name, "")
     if model in (
         CLOUD_MODEL,
@@ -178,6 +181,49 @@ def _endpoint(model: str) -> tuple[str, dict[str, str], str]:
 
 LOCAL_URL = ollama_host()
 LOCAL_MODEL = os.environ.get("OMNIROUTE_LOCAL_FALLBACK", "qwen3.5:2b")
+
+
+def current_local_url() -> str:
+    """The Ollama address right now (runtime settings first, then OLLAMA_HOST)."""
+    saved = brain_settings.get("ollama_host")
+    if saved:
+        from ultron.first_run import ollama_url
+
+        return ollama_url(str(saved))
+    return ollama_host()
+
+
+def current_local_model() -> str:
+    """The local chat model right now (runtime settings, then the module value)."""
+    override = brain_settings.get("local_model")
+    if override:
+        return str(override)
+    return LOCAL_MODEL
+
+
+def current_cloud_model() -> str:
+    """The cloud brain model right now (runtime settings, then ULTRON_BRAIN_MODEL)."""
+    override = brain_settings.get("cloud_model")
+    if override:
+        return str(override)
+    return os.environ.get("ULTRON_BRAIN_MODEL", CLOUD_MODEL)
+
+
+def current_provider() -> str:
+    """The active provider name: runtime setting, then ULTRON_PROVIDER."""
+    saved = brain_settings.get("provider")
+    if saved:
+        return str(saved).strip().lower()
+    return os.environ.get("ULTRON_PROVIDER", "").strip().lower()
+
+
+def local_only_mode() -> bool:
+    return brain_settings.get("mode") == "local-only"
+
+
+def allow_cloud_fallback() -> bool:
+    return bool(brain_settings.get("allow_cloud_fallback"))
+
 
 # The yes and no words come from the language packs (src/ultron/languages).
 _YES = re.compile(
@@ -835,7 +881,7 @@ _OMNIROUTE_DOWN_UNTIL = 0.0
 
 def _local_payload(messages: list[dict[str, Any]], *, stream: bool) -> dict[str, Any]:
     return {
-        "model": LOCAL_MODEL,
+        "model": current_local_model(),
         "messages": [
             {"role": m["role"], "content": m.get("content") or ""}
             for m in messages
@@ -919,7 +965,7 @@ def _say_route(mode: str, why: str = "") -> None:
 def _local_too_slow() -> _NoBrain:
     """The first answer loads the model from disk: a slow PC can run out of time."""
     return _NoBrain(
-        f"My offline model ({LOCAL_MODEL}) took too long to answer. Try again in a "
+        f"My offline model ({current_local_model()}) took too long to answer. Try again in a "
         "moment."
     )
 
@@ -948,7 +994,7 @@ def _check_local(r: httpx.Response) -> None:
                 f"My offline model ({LOCAL_MODEL}) can't answer: {why}"
             ) from exc
         raise _NoLocalModel(
-            f"My offline model isn't installed. Run: ollama pull {LOCAL_MODEL}"
+            f"My offline model isn't installed. Run: ollama pull {current_local_model()}"
         ) from exc
 
 
@@ -956,7 +1002,7 @@ def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
     t = time.time()
     try:
         r = httpx.post(
-            f"{LOCAL_URL}/api/chat",
+            f"{current_local_url()}/api/chat",
             json=_local_payload(messages, stream=False),
             timeout=httpx.Timeout(120, connect=2.0),
         )
@@ -965,7 +1011,7 @@ def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
     except _UNREACHABLE as exc:
         raise _local_off() from exc
     _check_local(r)
-    _BRAIN.update(model=LOCAL_MODEL, ms=int((time.time() - t) * 1000))
+    _BRAIN.update(model=current_local_model(), ms=int((time.time() - t) * 1000))
     content = (r.json().get("message") or {}).get("content") or ""
     return {"role": "assistant", "content": content}
 
@@ -977,7 +1023,7 @@ def _local_stream(messages: list[dict[str, Any]]):
     try:
         with httpx.stream(
             "POST",
-            f"{LOCAL_URL}/api/chat",
+            f"{current_local_url()}/api/chat",
             json=_local_payload(messages, stream=True),
             timeout=httpx.Timeout(120, connect=2.0, read=60),
         ) as r:
@@ -993,7 +1039,8 @@ def _local_stream(messages: list[dict[str, Any]]):
                 if delta:
                     if not marked:
                         _BRAIN.update(
-                            model=LOCAL_MODEL, ms=int((time.time() - t) * 1000)
+                            model=current_local_model(),
+                            ms=int((time.time() - t) * 1000),
                         )
                         marked = True
                     content += delta
@@ -1009,16 +1056,28 @@ def _local_stream(messages: list[dict[str, Any]]):
     except _UNREACHABLE as exc:
         raise _local_off() from exc
     if not marked:
-        _BRAIN.update(model=LOCAL_MODEL, ms=int((time.time() - t) * 1000))
+        _BRAIN.update(model=current_local_model(), ms=int((time.time() - t) * 1000))
     return {"role": "assistant", "content": content}
 
 
 def _chat(
-    messages: list[dict[str, Any]], tools: bool, ask: str = CLOUD_MODEL
+    messages: list[dict[str, Any]], tools: bool, ask: str | None = None
 ) -> dict[str, Any]:
     """One non-streamed completion: cloud combo first, local model as backup."""
     global _OMNIROUTE_DOWN_UNTIL
-    url, headers, model = _endpoint(ask)
+    if local_only_mode():
+        try:
+            return _local(messages)
+        except (
+            _NoLocalModel,
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.HTTPStatusError,
+        ):
+            if not allow_cloud_fallback():
+                raise
+            logger.warning("Local brain failed; trying the cloud brain")
+    url, headers, model = _endpoint(ask or current_cloud_model())
     if _skip_dead_omniroute(url, headers):
         _say_route("local", "cloud refused a moment ago; not asking it again yet")
         return _local(messages)
@@ -1059,7 +1118,9 @@ def _chat(
         if other := _spare_model(url, model, exc):
             logger.warning("%s failed (%s); asking %s", model, exc, other)
             return _chat(messages, tools, other)
-        _say_route("local", f"cloud failed ({exc}); {LOCAL_MODEL} without tools")
+        _say_route(
+            "local", f"cloud failed ({exc}); {current_local_model()} without tools"
+        )
         return _local(messages)
 
 
@@ -1159,6 +1220,40 @@ def _why_no_brain(
     )
 
 
+def _local_only_stream(messages: list[dict[str, Any]], own_browser: bool = True):
+    """Stream from the local Ollama model in local-only mode.
+
+    If the local model fails and the user turned on ULTRON_ALLOW_CLOUD_FALLBACK
+    (off by default, so a local-only app never quietly sends prompts to the cloud),
+    the cloud brain is tried as a fallback."""
+    try:
+        return (yield from _local_stream(messages))
+    except (
+        _NoLocalModel,
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        httpx.HTTPStatusError,
+    ) as exc:
+        if not allow_cloud_fallback():
+            if isinstance(exc, _NoLocalModel):
+                raise
+            raise _NoBrain(
+                f"Can't reach the local model {current_local_model()} at "
+                f"{current_local_url()} ({exc}). "
+                "Start Ollama (https://ollama.com/download) or run: ultron doctor."
+            ) from exc
+        logger.warning("Local brain failed (%s); trying the cloud brain", exc)
+        return (
+            yield from _chat_stream(
+                messages,
+                own_browser,
+                current_cloud_model(),
+                local_down=True,
+                local_only_done=True,
+            )
+        )
+
+
 def _no_brain(
     exc: Exception, headers: dict[str, str], local: Exception | None = None
 ) -> _NoBrain:
@@ -1177,21 +1272,35 @@ def _no_brain(
     return out
 
 
+
 def _chat_stream(  # -> Generator[str, None, dict]
     messages: list[dict[str, Any]],
     own_browser: bool = True,
-    model: str = BRAIN_MODEL,
+    model: str | None = None,
     effort: str | None = None,
     waits: tuple[int, ...] = (1, 2),
     local_down: bool = False,
+    local_only_done: bool = False,
     spare: bool = False,
 ):
     """Streamed completion with tools: yields text deltas, returns the full
     message (content + tool_calls). The combo, then the local model, if it fails first.
     A busy provider is asked again, after each of `waits` seconds, only when neither
-    answers: silence is worse than a backup model. `spare`: `model` is already the
-    provider's lighter one (SPARE_MODELS)."""
+    answers: silence is worse than a backup model.
+
+    Local-only mode (runtime setting) uses the local Ollama model directly.
+    One direction needs a setting, the other does not: when the *local* model
+    fails, the cloud model is only tried if ULTRON_ALLOW_CLOUD_FALLBACK is on
+    (otherwise the error is raised); when the *cloud* fails, the local model is
+    always tried. That setting is only for going from local to cloud.
+    `spare`: `model` is already the provider's lighter one (SPARE_MODELS)."""
     global _OMNIROUTE_DOWN_UNTIL
+    # `local_only_done` is set by the one caller that *is* the local-only path: it
+    # reached here as the allow_cloud_fallback branch, and re-entering local-only
+    # mode here called it again, over and over, until the stack ran out.
+    if local_only_mode() and not local_only_done:
+        return (yield from _local_only_stream(messages, own_browser))
+    model = model or current_cloud_model()
     url, headers, model_id = _endpoint(model)
     if _skip_dead_omniroute(url, headers):
         _say_route("local", "cloud refused a moment ago; not asking it again yet")
@@ -1289,11 +1398,16 @@ def _chat_stream(  # -> Generator[str, None, dict]
             )
         if content or calls:
             raise
-        if model != CLOUD_MODEL and not spare:
-            _say_route("cloud", f"{model} failed ({exc}); asking {CLOUD_MODEL}")
+        cloud_model = current_cloud_model()
+        if model != cloud_model and not spare:
+            _say_route("cloud", f"{model} failed ({exc}); asking {cloud_model}")
             return (
                 yield from _chat_stream(
-                    _unsigned(messages), own_browser, CLOUD_MODEL, effort
+                    _unsigned(messages),
+                    own_browser,
+                    cloud_model,
+                    effort,
+                    local_only_done=local_only_done,
                 )
             )
         if (
@@ -1317,12 +1431,15 @@ def _chat_stream(  # -> Generator[str, None, dict]
             )
         local_exc = None
         if not local_down:
-            _say_route("local", f"cloud failed ({exc}); {LOCAL_MODEL} without tools")
+            _say_route(
+                "local", f"cloud failed ({exc}); {current_local_model()} without tools"
+            )
             try:
                 return (yield from _local_stream(messages))
             except _NoLocalModel:
                 _say_route(
-                    "none", f"cloud failed ({exc}) and {LOCAL_MODEL} isn't pulled"
+                    "none",
+                    f"cloud failed ({exc}) and {current_local_model()} isn't pulled",
                 )
                 # OmniRoute isn't running (an offline setup): the missing model is
                 # the problem to fix. Otherwise the cloud's own error says more.
@@ -1334,7 +1451,7 @@ def _chat_stream(  # -> Generator[str, None, dict]
                 local_exc = failed
                 _say_route(
                     "none",
-                    f"cloud failed ({exc}) and local {LOCAL_MODEL} didn't answer",
+                    f"cloud failed ({exc}) and local {current_local_model()} didn't answer",
                 )
         # Nothing answered. OmniRoute (with a key or not) retries by itself.
         busy = isinstance(exc, (httpx.ReadError, httpx.RemoteProtocolError)) or (
@@ -3253,6 +3370,209 @@ def ultron_health(request: Request) -> dict[str, Any]:
     return dependency_health(request)
 
 
+class _BrainSettingsUpdate(BaseModel):
+    provider: str | None = None
+    api_base: str | None = None
+    cloud_model: str | None = None
+    local_model: str | None = None
+    vision_model: str | None = None
+    mode: str | None = None
+    allow_cloud_fallback: bool | None = None
+    api_key: str | None = None
+    ollama_host: str | None = None
+
+
+def _installed_local_models(url: str | None = None) -> list[str]:
+    """Model names currently installed in the local Ollama ([] when unreachable)."""
+    from ultron import first_run
+
+    return first_run.ollama_models(url or current_local_url()) or []
+
+
+def _brain_settings_payload() -> dict[str, Any]:
+    """The current brain settings and what can be picked, with no secrets."""
+    saved = brain_settings.read()
+    url, headers, model = _endpoint(current_cloud_model())
+    local_url = current_local_url()
+    local_models = _installed_local_models(local_url)
+    providers = []
+    for name, (base, key_name, default_model) in PROVIDERS.items():
+        providers.append(
+            {
+                "name": name,
+                "label": brain_settings.provider_label(name),
+                "default_model": default_model,
+                "default_base": base,
+                "key_env": key_name,
+                "key_set": brain_settings.key_is_set(name),
+            }
+        )
+    return {
+        "provider": current_provider() or "omniroute",
+        "api_base": saved.get("api_base") or os.environ.get("ULTRON_API_BASE", ""),
+        "cloud_url": url,
+        "cloud_model": saved.get("cloud_model") or model,
+        "cloud_auth_set": bool(headers.get("Authorization", "").strip())
+        and headers.get("Authorization", "").strip() != "Bearer",
+        "local_url": local_url,
+        "local_model": current_local_model(),
+        "vision_model": saved.get("vision_model")
+        or os.environ.get("ULTRON_VISION_MODEL", ""),
+        "mode": saved.get("mode", "cloud-first"),
+        "allow_cloud_fallback": bool(saved.get("allow_cloud_fallback")),
+        "ollama_host_env": os.environ.get("OLLAMA_HOST"),
+        "local_models": local_models,
+        "local_models_url": local_url,
+        "providers": providers,
+        "modes": list(brain_settings.MODES),
+    }
+
+
+@ultron_router.get("/v1/ultron/settings")
+def ultron_settings_get(request: Request) -> dict[str, Any]:
+    """Brain settings and model catalogue for the HUD's model switcher. No secrets."""
+    _check(request)
+    return _brain_settings_payload()
+
+
+@ultron_router.post("/v1/ultron/settings")
+def ultron_settings_set(req: _BrainSettingsUpdate, request: Request) -> dict[str, Any]:
+    """Change provider/models/mode at runtime (also saved for the next start).
+
+    With the owner lock on, only the owner may.
+    """
+    _check(request, json_body=True)
+    _local_only(request)
+    from ultron import owner_lock
+
+    if owner_lock.locked() and not owner_lock.owner_ok.get():
+        raise HTTPException(status_code=403, detail="Owner lock is on")
+    changes = req.model_dump(exclude_unset=True)
+    api_key = changes.pop("api_key", None)
+    if "provider" in changes and changes["provider"] not in (
+        *PROVIDERS,
+        "",
+        "omniroute",
+    ):
+        raise HTTPException(status_code=400, detail="Unknown provider")
+    if "mode" in changes and changes["mode"] not in brain_settings.MODES:
+        raise HTTPException(status_code=400, detail="Unknown mode")
+    if changes.get("provider") == "omniroute":
+        changes["provider"] = ""  # OmniRoute is the fallback when no provider is set
+    try:
+        if req.ollama_host is not None:
+            from ultron.first_run import ollama_url
+
+            changes["ollama_host"] = ollama_url(req.ollama_host)
+        if changes:
+            brain_settings.update(changes)
+        if api_key:
+            provider = brain_settings.get("provider") or req.provider or ""
+            if not provider:
+                raise ValueError("Pick a provider before adding its API key")
+            brain_settings.set_api_key(provider, api_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    brain_settings.apply_env()
+    return _brain_settings_payload()
+
+
+@ultron_router.get("/v1/ultron/models")
+def ultron_models(request: Request) -> dict[str, Any]:
+    """Models available right now: local (Ollama) and the cloud presets."""
+    _check(request)
+    return {
+        "local": _installed_local_models(),
+        "local_url": current_local_url(),
+        "cloud": {
+            name: {"base": base, "default_model": default}
+            for name, (base, _key, default) in PROVIDERS.items()
+        },
+    }
+
+
+class _BrainTest(BaseModel):
+    target: str = "local"  # "local" or "cloud"
+    model: str | None = None
+
+
+@ultron_router.post("/v1/ultron/test")
+def ultron_test_model(req: _BrainTest, request: Request) -> dict[str, Any]:
+    """Send a tiny prompt to the local or cloud model and show what answered.
+
+    With the owner lock on, only the owner may.
+    """
+    _check(request, json_body=True)
+    _local_only(request)
+    from ultron import owner_lock
+
+    if owner_lock.locked() and not owner_lock.owner_ok.get():
+        raise HTTPException(status_code=403, detail="Owner lock is on")
+    prompt = "Say OK in one word."
+    started = time.time()
+    try:
+        if req.target == "cloud":
+            url, headers, model = _endpoint(req.model or current_cloud_model())
+            body: dict[str, Any] = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 40,
+                "stream": False,
+            }
+            if not headers:
+                body["reasoning_effort"] = "none"
+            r = httpx.post(
+                url, json=body, headers=headers, timeout=httpx.Timeout(60, connect=3.0)
+            )
+            r.raise_for_status()
+            data = r.json()
+            answer = (
+                ((data.get("choices") or [{}])[0].get("message") or {}).get("content")
+                or ""
+            ).strip()
+            return {
+                "ok": True,
+                "target": "cloud",
+                "model": data.get("model") or model,
+                "answer": answer,
+                "ms": int((time.time() - started) * 1000),
+            }
+        model = req.model or current_local_model()
+        r = httpx.post(
+            f"{current_local_url()}/api/chat",
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "think": False,
+                "options": {"num_ctx": 2048, "num_predict": 40},
+            },
+            timeout=httpx.Timeout(90, connect=3.0),
+        )
+        r.raise_for_status()
+        answer = ((r.json().get("message") or {}).get("content") or "").strip()
+        return {
+            "ok": True,
+            "target": "local",
+            "model": model,
+            "answer": answer,
+            "ms": int((time.time() - started) * 1000),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "target": req.target,
+            "model": req.model
+            or (
+                current_cloud_model()
+                if req.target == "cloud"
+                else current_local_model()
+            ),
+            "error": f"{type(exc).__name__}: {exc}",
+            "ms": int((time.time() - started) * 1000),
+        }
+
+
 @ultron_router.get("/v1/ultron/stats")
 def ultron_stats(request: Request) -> dict[str, Any]:
     """Live stats plus the self test and system check, for the HUD. Read-only."""
@@ -3489,7 +3809,7 @@ def ultron_phone_keys(
     other: dict[str, str] | None = None
     provider = os.environ.get("ULTRON_PROVIDER", "").strip().lower()
     if provider in PROVIDERS and provider not in (free | paid_names):
-        url, headers, model = _endpoint(BRAIN_MODEL)
+        url, headers, model = _endpoint(current_cloud_model())
         key = headers["Authorization"].removeprefix("Bearer ")
         if url.startswith("https://") and key:  # a server on this PC is no use away
             other = {
