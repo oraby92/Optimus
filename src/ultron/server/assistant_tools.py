@@ -143,7 +143,10 @@ TOOLS = [
         "Control music/video and volume: play_pause, next, previous, stop, mute, volume_up, "
         "volume_down, or set_volume with level 0-100. play_pause also pauses or resumes a "
         "video with sound in the user's browser (YouTube, a Facebook reel); a muted one "
-        "needs its Unmute clicked first.",
+        "needs its Unmute clicked first. On Windows also: pause_all (pauses every player "
+        "in every app; use it when everything must stop or go quiet), resume_all (goes "
+        "on with what pause_all paused) and restart (what plays now starts again from "
+        "its beginning; not the same as previous).",
         {"action": _S, "level": _I},
         ["action"],
     ),
@@ -838,6 +841,14 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
     if name == "media_control":
         action = str(args.get("action", "")).lower().replace(" ", "_").replace("-", "_")
+        if action in ("pause_all", "resume_all", "restart"):
+            from ultron.server import players
+
+            if not players.available():
+                return "That works on Windows only so far."
+            if action == "pause_all":
+                return players.pause_all()
+            return players.resume() if action == "resume_all" else players.restart()
         if action == "set_volume":
             level = max(0, min(int(args.get("level") or 0), 100))
             _tap(_VK["volume_down"], 50)  # to 0, then up in 2% steps

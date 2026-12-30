@@ -1908,6 +1908,18 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
         lambda m: ("media_control", {"action": "mute"}),
     ),
     (
+        re.compile(
+            r"(pause everything|(pause|stop) all( of)?( the| my)? "
+            r"(music|videos|players|media))( that('?s| is) playing)?",
+            re.I,
+        ),
+        lambda m: ("media_control", {"action": "pause_all"}),
+    ),
+    (
+        re.compile(r"(resume|unpause) (everything|all( of)?( it| them)?)", re.I),
+        lambda m: ("media_control", {"action": "resume_all"}),
+    ),
+    (
         # The media key also pauses a web video with sound (YouTube, a Facebook reel).
         re.compile(
             r"(pause|play|resume|unpause)( it| this| that| the)?"
@@ -3742,6 +3754,7 @@ if __name__ == "__main__":  # quick self-check of the confirmation rules
         "volume down please": 'media_control {"action": "volume_down"}',
         "Next song.": 'media_control {"action": "next"}',
         "pause": 'media_control {"action": "play_pause"}',
+        "pause everything": 'media_control {"action": "pause_all"}',
         "Scroll down a bit.": 'desktop_keys {"app": "Edge", "keys": "pagedown"}',
         "page up": 'desktop_keys {"app": "Edge", "keys": "pageup"}',
         "Switch to the previous tab.": 'desktop_keys {"app": "Edge", "keys": "ctrl+shift+tab"}',
