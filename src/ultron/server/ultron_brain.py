@@ -689,6 +689,8 @@ _GUARD_DESKTOP = (
     "Edge/Chrome, signed in as them; never say you can't. Never say something isn't on the "
     "screen before looking with desktop_elements in this turn. If what the user named isn't "
     "there, say so in one sentence and stop: don't press keys, go back or search to hunt for it. "
+    "To play a song, artist, album or playlist by name in Spotify, call play_on_spotify, not the "
+    "desktop tools; say it plays only if the tool saw that. "
 )
 _GUARD_CORE_TOOLS = (
     "You also have memory (remember, recall, forget), reminders (set_reminder, list_reminders, cancel_reminder), "
@@ -772,9 +774,10 @@ def _modules() -> tuple[Any, ...]:
         self_dev,
     ]
     if desktop_control_enabled():
-        from ultron.server import desktop_control
+        from ultron.server import desktop_control, spotify_app
 
         modules.insert(2, desktop_control)
+        modules.append(spotify_app)
     if _bugbounty_enabled():
         from ultron.server import bugbounty
 
