@@ -15,6 +15,7 @@ import { SupportBill } from '../components/SupportBill';
 import { tipDue, tipShown } from '../lib/supportStats';
 import { finishedPauseMs, firstClause, oneAtATime, onlyEnglish, ringSlice, soundsFinished, sttLanguage, toWav16k, type Ring } from '../lib/utterance';
 import { shouldAutoStartMic, transcriptStandbyHint } from '../lib/handsFree';
+import { DesktopOrbSettings } from '../components/DesktopOrbSettings';
 import { useSupporter } from '../lib/early';
 import { checkKey, saveKey } from '../lib/license';
 import { NeuralOrb } from '../lib/neuralOrb';
@@ -2558,6 +2559,8 @@ export function UltronPage() {
                 </select>
               </Tip>
             </label>
+
+            {!onPhone() && <DesktopOrbSettings accent={accent} />}
 
             <label>
               <span>Brain</span>

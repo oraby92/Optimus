@@ -2962,6 +2962,36 @@ def ultron_set_accessibility(req: _Accessibility, request: Request) -> dict[str,
     return {"adhd": req.adhd}
 
 
+class _DesktopOrb(BaseModel):
+    label: str | None = Field(None, max_length=12)
+    label_style: str | None = Field(None, max_length=12)
+    label_color: str | None = Field(None, max_length=12)
+    tint: str | None = Field(None, max_length=12)
+    size: str | None = Field(None, max_length=12)
+    idle_opacity: int | None = Field(None, ge=30, le=100)
+    accent: str | None = Field(None, max_length=7)
+
+
+@ultron_router.get("/v1/ultron/desktop-orb")
+def ultron_desktop_orb(request: Request) -> dict[str, Any]:
+    _check(request)
+    from ultron import desktop_orb
+
+    return desktop_orb.load_style()
+
+
+@ultron_router.post("/v1/ultron/desktop-orb")
+def ultron_set_desktop_orb(req: _DesktopOrb, request: Request) -> dict[str, Any]:
+    """Settings -> Desktop orb. The desktop app picks the change up within a second."""
+    _check(request, json_body=True)
+    from ultron import desktop_orb
+
+    try:
+        return desktop_orb.save_style(req.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Not a valid {exc}") from exc
+
+
 @ultron_router.get("/v1/ultron/actions")
 def ultron_actions(request: Request, limit: int = 100) -> dict[str, Any]:
     _check(request)
