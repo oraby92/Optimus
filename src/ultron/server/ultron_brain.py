@@ -689,6 +689,7 @@ _GUARD_DESKTOP = (
     "Edge/Chrome, signed in as them; never say you can't. Never say something isn't on the "
     "screen before looking with desktop_elements in this turn. If what the user named isn't "
     "there, say so in one sentence and stop: don't press keys, go back or search to hunt for it. "
+    "To put windows side by side, in a corner, or to maximise or minimise one, call arrange_windows. "
 )
 _GUARD_CORE_TOOLS = (
     "You also have memory (remember, recall, forget), reminders (set_reminder, list_reminders, cancel_reminder), "
@@ -772,9 +773,10 @@ def _modules() -> tuple[Any, ...]:
         self_dev,
     ]
     if desktop_control_enabled():
-        from ultron.server import desktop_control
+        from ultron.server import desktop_control, window_places
 
         modules.insert(2, desktop_control)
+        modules.append(window_places)
     if _bugbounty_enabled():
         from ultron.server import bugbounty
 
