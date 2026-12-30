@@ -38,7 +38,7 @@ from urllib.parse import quote
 import httpx
 import tomllib
 
-from ultron import languages
+from ultron import languages, launcher
 from ultron.core.paths import get_config_dir
 from ultron.core.utils import open_path
 from ultron.first_run import ollama_host
@@ -230,6 +230,11 @@ def _mentions(text: str, words: str) -> bool:
             return True
         at = text.find(words, at + 1)
     return False
+
+
+def _no_accents(text: str) -> str:
+    """*text* without accents: a recognizer may write "medico" for "médico"."""
+    return re.sub("[\u0300-\u036f]", "", unicodedata.normalize("NFD", text))
 
 
 # -- reminders + events ----------------------------------------------------------
@@ -613,21 +618,27 @@ _RISKY_EXT = {
 _LAST_FILES: list[Path] = []
 
 
+def _folder(name: str) -> Path:
+    """Where the user's *name* folder really is: OneDrive or a policy may have moved
+    it, and in OneDrive its name follows the language ("Escritorio")."""
+    return launcher._shell_folder(name) or _HOME / name
+
+
 def _roots(folder: str | None) -> list[Path]:
     names = [
         f for f in _FOLDERS if folder and f.lower() == folder.strip().lower()
     ] or _FOLDERS
-    roots = [_HOME / n for n in names]
+    roots = [_folder(n) for n in names] + [_HOME / n for n in names]
     roots += [p / n for p in _HOME.glob("OneDrive*") for n in names]
-    return [r for r in roots if r.is_dir()]
+    return [r for r in dict.fromkeys(roots) if r.is_dir()]
 
 
 def find_files(name: str = "", kind: str = "", folder: str = "") -> list[Path]:
-    words = [w for w in re.split(r"\W+", (name or "").lower()) if w]
+    words = [w for w in re.split(r"\W+", _no_accents((name or "").lower())) if w]
     ext = "." + kind.strip(". ").lower() if kind and kind.strip(". ") else ""
     hits: list[tuple[float, Path]] = []
-    scanned = 0
     for root in _roots(folder):
+        scanned = 0
         base_depth = len(root.parts)
         for dirpath, dirs, files in os.walk(root):
             dirs[:] = [
@@ -643,7 +654,7 @@ def find_files(name: str = "", kind: str = "", folder: str = "") -> list[Path]:
                 if (
                     _SECRET_FILE.search(low)
                     or (ext and not low.endswith(ext))
-                    or not all(w in low for w in words)
+                    or not all(w in _no_accents(low) for w in words)
                 ):
                     continue
                 p = Path(dirpath) / f
@@ -651,7 +662,7 @@ def find_files(name: str = "", kind: str = "", folder: str = "") -> list[Path]:
                     hits.append((p.stat().st_mtime, p))
                 except OSError:
                     pass
-            if scanned > 60000:  # ponytail: scan cap keeps it ~1-2 s on a big disk
+            if scanned > 60000:  # ponytail: per folder, keeps a big disk to seconds
                 break
     hits.sort(reverse=True)
     return [p for _, p in hits[:10]]
@@ -962,7 +973,9 @@ def execute(action: str, args: dict[str, Any]) -> str:
         return f"Opened {Path(args['path']).name}."
     if action == "move_file":
         src = Path(args["path"])
-        dest = _HOME / args["to"] / src.name
+        dest = _folder(args["to"]) / src.name
+        if not dest.parent.is_dir():
+            return f"This PC has no {args['to']} folder, so nothing was moved."
         if dest.exists():
             return f"{dest.name} already exists in {args['to']}; I didn't overwrite it."
         shutil.move(str(src), str(dest))

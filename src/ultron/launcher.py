@@ -85,12 +85,17 @@ _SL_SET_PATH = 20
 # IPersistFile, after IUnknown and GetClassID: IsDirty, Load, Save.
 _IPF_SAVE = 6
 
-# The two folders a user finds Ultron in, by the names both SHGetKnownFolderPath and the
-# registry's "User Shell Folders" know them by, and their GUIDs (FOLDERID_Programs,
-# FOLDERID_Desktop).
+# Windows' own folders and their GUIDs (FOLDERID_<name>). The first two are where a user
+# finds Ultron, and the registry's "User Shell Folders" has them under the same names.
+# The others are the ones Ultron looks for files in.
 _FOLDER_IDS = {
     "Programs": "A77F5D77-2E2B-44C3-A6A2-ABA601054A51",
     "Desktop": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
+    "Documents": "FDD39AD0-238F-46AF-ADB4-6C85480369C7",
+    "Downloads": "374DE290-123F-4565-9164-39C4925E467B",
+    "Pictures": "33E28130-4E1E-4676-835A-98395C3BC3BB",
+    "Videos": "18989B1D-99B5-455B-841C-AB7C74E4DDFC",
+    "Music": "4BD8D571-6D19-48D3-BE97-422220080E43",
 }
 _SHELL_FOLDERS_KEY = (
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"

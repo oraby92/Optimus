@@ -16,6 +16,9 @@ press **Pair my phone** and open the web app's code with the phone's camera. Onl
 app's files load without the pairing key, and the key opens only Ultron's own routes.
 See the [phone web app guide](docs/user-guide/phone.md).
 
+**Fixed:** with OneDrive backing up the Desktop or Documents, "move it to the Desktop"
+failed or used a folder you don't see. Files are also found with or without accents.
+
 **Faster voice.** Hands-free with the local ears writes your sentence down while you
 pause, and answers as soon as it reads as finished instead of always waiting the full
 pause. The first words are spoken sooner.
