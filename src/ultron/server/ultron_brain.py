@@ -689,6 +689,10 @@ _GUARD_DESKTOP = (
     "Edge/Chrome, signed in as them; never say you can't. Never say something isn't on the "
     "screen before looking with desktop_elements in this turn. If what the user named isn't "
     "there, say so in one sentence and stop: don't press keys, go back or search to hunt for it. "
+    "When the user asks where something is on the screen or which button to press, call "
+    "show_on_screen: it puts a ring around it, so they can press it themselves. "
+    "When they want to be shown step by step how to do something themselves, call guide_me "
+    "instead of doing it for them. "
 )
 _GUARD_CORE_TOOLS = (
     "You also have memory (remember, recall, forget), reminders (set_reminder, list_reminders, cancel_reminder), "
@@ -772,9 +776,10 @@ def _modules() -> tuple[Any, ...]:
         self_dev,
     ]
     if desktop_control_enabled():
-        from ultron.server import desktop_control
+        from ultron.server import desktop_control, guide_me, show_on_screen
 
         modules.insert(2, desktop_control)
+        modules += [show_on_screen, guide_me]
     if _bugbounty_enabled():
         from ultron.server import bugbounty
 
@@ -1407,6 +1412,8 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
             if isinstance(result, dict) and "final" in result:
                 # Private answer (e.g. local screen reading): shown to the user, not sent to the cloud.
                 _FINAL[conv] = result["final"]
+                if "guide" in result:  # "next" and "back" are for this conversation
+                    mod.begin(conv, result["guide"])
                 return "Answered the user directly."
             if isinstance(result, dict) and "untrusted" in result:
                 return untrusted.format(
@@ -2324,6 +2331,15 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         done = _approved(conv, draft, last)
         if done is not None:
             yield done
+            return
+
+    if desktop_control_enabled():
+        from ultron.server import guide_me
+
+        # Before the instant commands: in a guide "next" isn't the next song.
+        step = guide_me.answer(conv, last)
+        if step is not None:
+            yield step
             return
 
     quick = _instant(conv, last)
