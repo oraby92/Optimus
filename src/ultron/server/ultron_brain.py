@@ -689,6 +689,9 @@ _GUARD_DESKTOP = (
     "Edge/Chrome, signed in as them; never say you can't. Never say something isn't on the "
     "screen before looking with desktop_elements in this turn. If what the user named isn't "
     "there, say so in one sentence and stop: don't press keys, go back or search to hunt for it. "
+    "A whole job inside one app that needs several clicks (find a setting, calculate, fill in a page) "
+    "goes to screen_task once, not to single clicks. For a film or series in Disney+ or Prime Video "
+    "call play_film. "
 )
 _GUARD_CORE_TOOLS = (
     "You also have memory (remember, recall, forget), reminders (set_reminder, list_reminders, cancel_reminder), "
@@ -772,9 +775,10 @@ def _modules() -> tuple[Any, ...]:
         self_dev,
     ]
     if desktop_control_enabled():
-        from ultron.server import desktop_control
+        from ultron.server import desktop_control, film_apps, screen_task
 
         modules.insert(2, desktop_control)
+        modules += [screen_task, film_apps]
     if _bugbounty_enabled():
         from ultron.server import bugbounty
 
@@ -2317,6 +2321,13 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     if conv == "desktop" and hud_listening():  # two mics, one answer
         logger.info("Ignored the desktop mic: the HUD page is listening: %s", last[:80])
         return
+    if desktop_control_enabled():
+        from ultron.server import screen_jobs
+
+        if screen_jobs.running() and screen_jobs.STOP_WORDS.fullmatch(last):
+            screen_jobs.stop()
+            yield "Stopping."
+            return
     draft = _DRAFTS.pop(conv, None)
     if draft and time.time() - draft.get("ts", time.time()) > PENDING_SECONDS:
         draft = None
@@ -2716,6 +2727,16 @@ def ultron_reply(req: _ReplyRequest, request: Request) -> dict[str, Any]:
     return {"text": text, "draft_pending": pending}
 
 
+class _ReplyStream(StreamingResponse):
+    """A HUD that hears "stop" only hangs up: that has to end a screen job too."""
+
+    async def listen_for_disconnect(self, receive: Any) -> None:
+        from ultron.server import screen_jobs
+
+        await super().listen_for_disconnect(receive)
+        screen_jobs.stop()
+
+
 @ultron_router.post("/v1/ultron/reply/stream")
 def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingResponse:
     """Plain-text stream of the answer, so speech can start on the first sentence.
@@ -2773,7 +2794,7 @@ def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingRespon
         finally:
             assistant_tools.remember_said(said)
 
-    return StreamingResponse(
+    return _ReplyStream(
         body(),
         media_type="text/plain; charset=utf-8",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
