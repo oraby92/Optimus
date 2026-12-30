@@ -129,6 +129,22 @@ class TestStreamableHTTPTransport:
         headers = mock_client.post.call_args[1]["headers"]
         assert "Authorization" not in headers
 
+    def test_custom_headers_override_bearer_token(self, _mock_httpx_client):
+        from ultron.mcp.transport import StreamableHTTPTransport
+
+        mock_client = _mock_httpx_client
+        mock_client.post.return_value = _make_http_response({})
+        transport = StreamableHTTPTransport(
+            "http://localhost:9583/mcp",
+            token="ignored",
+            headers={"X-Client": "openultron", "Authorization": "Basic custom"},
+        )
+        transport.send(MCPRequest(method="tools/list", id=1))
+
+        headers = mock_client.post.call_args[1]["headers"]
+        assert headers["X-Client"] == "openultron"
+        assert headers["Authorization"] == "Basic custom"
+
     def test_empty_token_does_not_send_header(self, _mock_httpx_client):
         """token='' → no Authorization (empty/falsy tokens skip the header).
 
@@ -197,8 +213,7 @@ class TestStreamableHTTPTransport:
         transport.close()
         mock_client.close.assert_called_once()
 
-    def test_backward_compat_alias(self):
-        """SSETransport should be the same class as StreamableHTTPTransport."""
+    def test_sse_transport_is_distinct_from_streamable_http(self):
         from ultron.mcp.transport import SSETransport, StreamableHTTPTransport
 
-        assert SSETransport is StreamableHTTPTransport
+        assert SSETransport is not StreamableHTTPTransport

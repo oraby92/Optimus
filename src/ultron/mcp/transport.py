@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Mapping, Optional
 
 from ultron.mcp.protocol import MCPRequest, MCPResponse
 
@@ -269,6 +269,7 @@ class StreamableHTTPTransport(MCPTransport):
         url: str,
         *,
         token: Optional[str] = None,
+        headers: Optional[Mapping[str, str]] = None,
         connect_timeout: float = 10.0,
         request_timeout: float = 60.0,
     ) -> None:
@@ -276,6 +277,7 @@ class StreamableHTTPTransport(MCPTransport):
 
         self._url = url
         self._token = token
+        self._headers = dict(headers or {})
         self._session_id: Optional[str] = None
         self._client = httpx.Client(
             timeout=httpx.Timeout(
@@ -306,8 +308,11 @@ class StreamableHTTPTransport(MCPTransport):
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
+            **self._headers,
         }
-        if self._token:
+        if self._token and not any(
+            name.lower() == "authorization" for name in self._headers
+        ):
             headers["Authorization"] = f"Bearer {self._token}"
         if self._session_id is not None:
             headers["Mcp-Session-Id"] = self._session_id
@@ -393,8 +398,256 @@ class StreamableHTTPTransport(MCPTransport):
         self._client.close()
 
 
-# Backward-compatible alias
-SSETransport = StreamableHTTPTransport
+class SSETransport(MCPTransport):
+    """Legacy MCP HTTP+SSE transport.
+
+    The server opens a long-lived event stream and advertises a separate
+    message endpoint. Requests are POSTed there; matching responses arrive
+    over the event stream.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        token: Optional[str] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        connect_timeout: float = 10.0,
+        request_timeout: float = 60.0,
+    ) -> None:
+        import httpx
+
+        self._url = url
+        self._token = token
+        self._headers = dict(headers or {})
+        self._response_timeout = request_timeout
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(
+                connect=connect_timeout,
+                read=request_timeout,
+                write=request_timeout,
+                pool=connect_timeout,
+            )
+        )
+        self._closed = threading.Event()
+        self._endpoint_ready = threading.Event()
+        self._condition = threading.Condition()
+        self._message_url: Optional[str] = None
+        self._waiters: dict[int | str, queue.Queue[Any]] = {}
+        self._listener_error: Optional[Exception] = None
+        self._listener = threading.Thread(
+            target=self._listen,
+            name="openjarvis-mcp-sse",
+            daemon=True,
+        )
+        self._listener.start()
+        if not self._endpoint_ready.wait(timeout=connect_timeout):
+            error = self._listener_error
+            self.close()
+            detail = f": {error}" if error else ""
+            raise RuntimeError(
+                f"Timed out waiting for MCP SSE endpoint at {self._safe_url()}{detail}"
+            )
+
+    def _safe_url(self) -> str:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(self._url)
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    def _build_headers(self, *, event_stream: bool) -> dict[str, str]:
+        headers = {
+            "Accept": "text/event-stream" if event_stream else "application/json",
+            **self._headers,
+        }
+        if not event_stream:
+            headers.setdefault("Content-Type", "application/json")
+        if self._token and not any(
+            name.lower() == "authorization" for name in self._headers
+        ):
+            headers["Authorization"] = f"Bearer {self._token}"
+        return headers
+
+    def _listen(self) -> None:
+        backoff = 0.2
+        while not self._closed.is_set():
+            try:
+                with self._client.stream(
+                    "GET",
+                    self._url,
+                    headers=self._build_headers(event_stream=True),
+                ) as response:
+                    response.raise_for_status()
+                    backoff = 0.2
+                    event_name = ""
+                    data: list[str] = []
+                    for line in response.iter_lines():
+                        if self._closed.is_set():
+                            return
+                        if not line:
+                            if event_name or data:
+                                self._handle_event(event_name, data)
+                            event_name, data = "", []
+                            continue
+                        if line.startswith(":"):
+                            continue
+                        field, separator, value = line.partition(":")
+                        if not separator:
+                            value = ""
+                        elif value.startswith(" "):
+                            value = value[1:]
+                        if field == "event":
+                            event_name = value
+                        elif field == "data":
+                            data.append(value)
+                    if event_name or data:
+                        self._handle_event(event_name, data)
+                    if not self._closed.is_set():
+                        raise RuntimeError("MCP SSE event stream disconnected")
+            except Exception as exc:
+                if self._closed.is_set():
+                    return
+                self._listener_error = exc
+                with self._condition:
+                    self._message_url = None
+                    self._endpoint_ready.clear()
+                    self._condition.notify_all()
+                logger.warning(
+                    "MCP SSE stream disconnected from %s; reconnecting: %s",
+                    self._safe_url(),
+                    exc,
+                )
+                self._closed.wait(backoff)
+                backoff = min(backoff * 2, 2.0)
+
+    def _handle_event(self, event_name: str, data: list[str]) -> None:
+        payload = "\n".join(data)
+        if event_name == "endpoint":
+            from urllib.parse import urljoin, urlparse
+
+            endpoint = urlparse(urljoin(self._url, payload))
+            configured = urlparse(self._url)
+
+            def effective_port(parsed: Any) -> int | None:
+                if parsed.port is not None:
+                    return parsed.port
+                return {"http": 80, "https": 443}.get(parsed.scheme.lower())
+
+            if (
+                endpoint.scheme.lower() != configured.scheme.lower()
+                or (endpoint.hostname or "").lower()
+                != (configured.hostname or "").lower()
+                or effective_port(endpoint) != effective_port(configured)
+            ):
+                raise ValueError(
+                    "MCP SSE message endpoint must use the configured server "
+                    "scheme, host, and port"
+                )
+            with self._condition:
+                self._message_url = endpoint.geturl()
+                self._listener_error = None
+                self._endpoint_ready.set()
+                self._condition.notify_all()
+            return
+        if event_name != "message" or not payload:
+            return
+        try:
+            parsed = json.loads(payload)
+            if not isinstance(parsed, dict) or "id" not in parsed:
+                return
+            response = MCPResponse.from_json(payload)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            logger.debug("Ignoring malformed JSON-RPC message on MCP SSE stream")
+            return
+        with self._condition:
+            waiter = self._waiters.get(response.id)
+        if waiter is not None:
+            try:
+                waiter.put_nowait(response)
+            except queue.Full:
+                pass
+
+    def _wait_for_endpoint(self) -> str:
+        deadline = time.monotonic() + self._response_timeout
+        with self._condition:
+            while self._message_url is None and not self._closed.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    detail = f": {self._listener_error}" if self._listener_error else ""
+                    raise RuntimeError(
+                        f"Timed out waiting for MCP SSE endpoint{detail}"
+                    )
+                self._condition.wait(timeout=remaining)
+            if self._closed.is_set():
+                raise RuntimeError("MCP SSE transport is closed")
+            return self._message_url
+
+    def _post(self, request: MCPRequest) -> Any:
+        endpoint = self._wait_for_endpoint()
+        try:
+            response = self._client.post(
+                endpoint,
+                json=request.to_dict(),
+                headers=self._build_headers(event_stream=False),
+            )
+            response.raise_for_status()
+            return response
+        except Exception as exc:
+            if self._closed.is_set():
+                raise RuntimeError("MCP SSE transport is closed") from exc
+            raise RuntimeError(
+                f"Failed to send MCP request to {self._safe_url()}: {exc}"
+            ) from exc
+
+    def send(self, request: MCPRequest) -> MCPResponse:
+        if request.id is None:
+            raise ValueError("MCP SSE request must have an id")
+        waiter: queue.Queue[Any] = queue.Queue(maxsize=1)
+        with self._condition:
+            if request.id in self._waiters:
+                raise RuntimeError(f"Duplicate MCP request id {request.id!r}")
+            self._waiters[request.id] = waiter
+        try:
+            response = self._post(request)
+            if response.content:
+                try:
+                    parsed = MCPResponse.from_json(response.text)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    parsed = None
+                if parsed is not None and parsed.id == request.id:
+                    return parsed
+            try:
+                result = waiter.get(timeout=self._response_timeout)
+            except queue.Empty as exc:
+                raise RuntimeError(
+                    f"Timed out waiting for MCP SSE response id {request.id!r}"
+                ) from exc
+            if isinstance(result, Exception):
+                raise result
+            return result
+        finally:
+            with self._condition:
+                self._waiters.pop(request.id, None)
+
+    def send_notification(self, request: MCPRequest) -> None:
+        self._post(request)
+
+    def close(self) -> None:
+        if self._closed.is_set():
+            return
+        self._closed.set()
+        with self._condition:
+            self._message_url = None
+            self._endpoint_ready.set()
+            for waiter in self._waiters.values():
+                try:
+                    waiter.put_nowait(RuntimeError("MCP SSE transport is closed"))
+                except queue.Full:
+                    pass
+            self._condition.notify_all()
+        self._client.close()
+        if self._listener is not threading.current_thread():
+            self._listener.join(timeout=2)
 
 
 __all__ = [

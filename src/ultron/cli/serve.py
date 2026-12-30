@@ -121,7 +121,12 @@ def _build_serve_tools(
 
     mcp_tools = managed_mcp_tools or []
     if tools_configured:
-        mcp_tools = [tool for tool in mcp_tools if tool.spec.name in allowed]
+        mcp_tools = [
+            tool
+            for tool in mcp_tools
+            if tool.spec.name in allowed
+            or getattr(tool, "remote_name", None) in allowed
+        ]
     if mcp_tools:
         existing = {t.spec.name for t in tools}
         for t in mcp_tools:

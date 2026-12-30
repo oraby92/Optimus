@@ -33,6 +33,7 @@ def _mock_mcp_stack():
     """Patch MCPClient / transports / MCPToolProvider so no real I/O happens."""
     with (
         patch("ultron.mcp.client.MCPClient") as MockClient,
+        patch("ultron.mcp.transport.SSETransport") as MockSSE,
         patch("ultron.mcp.transport.StreamableHTTPTransport") as MockHttp,
         patch("ultron.mcp.transport.StdioTransport") as MockStdio,
         patch("ultron.tools.mcp_adapter.MCPToolProvider") as MockProvider,
@@ -42,6 +43,7 @@ def _mock_mcp_stack():
         MockClient.return_value.initialize.return_value = None
         yield {
             "client": MockClient,
+            "sse": MockSSE,
             "http": MockHttp,
             "stdio": MockStdio,
             "provider": MockProvider,
@@ -129,6 +131,55 @@ class TestLoaderTokenPlumbing:
         _mock_mcp_stack["stdio"].assert_called_once_with(
             command=["mcp-server-foo", "--flag"]
         )
+
+    def test_sse_transport_and_custom_headers(self, _mock_mcp_stack):
+        from ultron.mcp.loader import load_mcp_tools_from_config
+
+        cfg = _make_mcp_cfg(
+            enabled=True,
+            servers=[
+                {
+                    "name": "remote",
+                    "transport": "sse",
+                    "url": "https://example.test/sse",
+                    "token": "secret",
+                    "headers": {"X-Client": "openultron"},
+                }
+            ],
+        )
+
+        load_mcp_tools_from_config(cfg)
+
+        _mock_mcp_stack["sse"].assert_called_once_with(
+            url="https://example.test/sse",
+            token="secret",
+            headers={"X-Client": "openultron"},
+        )
+        _mock_mcp_stack["http"].assert_not_called()
+
+    def test_url_takes_precedence_when_command_is_also_configured(
+        self, _mock_mcp_stack
+    ):
+        from ultron.mcp.loader import load_mcp_tools_from_config
+
+        cfg = _make_mcp_cfg(
+            enabled=True,
+            servers=[
+                {
+                    "name": "both",
+                    "url": "http://example.test/mcp",
+                    "command": "unexpected-local-command",
+                    "args": ["--flag"],
+                }
+            ],
+        )
+
+        load_mcp_tools_from_config(cfg)
+
+        _mock_mcp_stack["http"].assert_called_once_with(
+            url="http://example.test/mcp", token=None
+        )
+        _mock_mcp_stack["stdio"].assert_not_called()
 
 
 class TestLoaderFiltering:

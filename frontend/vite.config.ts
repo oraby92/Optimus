@@ -75,7 +75,7 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-        navigateFallbackDenylist: [/^\/v1\//, /^\/health/, /^\/dashboard/, /^\/api\//],
+        navigateFallbackDenylist: [/^\/v1\//, /^\/health/, /^\/dashboard/, /^\/api\//, /^\/mcp-oauth\//],
       },
     }),
   ],
@@ -116,6 +116,7 @@ export default defineConfig({
       },
       '/health': apiTarget,
       '/api': apiTarget,
+      '/mcp-oauth': apiTarget,
       // Voice mode talks to the local OmniRoute gateway directly: ~0.3s to
       // first token vs ~4.6s through the agent server's tool-laden prompt.
       '/omni': {

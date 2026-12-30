@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import queue
 import sys
 import textwrap
+import threading
 import time
 from unittest.mock import MagicMock, patch
 
@@ -658,6 +660,127 @@ class TestStreamableHTTPTransport:
         second_call_headers = mock_client.post.call_args_list[1][1]["headers"]
         assert second_call_headers["Mcp-Session-Id"] == "sess-abc-123"
 
-    def test_sse_transport_alias(self):
-        """SSETransport should be an alias for StreamableHTTPTransport."""
-        assert SSETransport is StreamableHTTPTransport
+    def test_sse_transport_dispatches_stream_messages(self):
+        from ultron.mcp.protocol import MCPResponse
+
+        transport = object.__new__(SSETransport)
+        transport._url = "http://localhost:8080/sse"
+        transport._condition = threading.Condition()
+        transport._endpoint_ready = threading.Event()
+        transport._message_url = None
+        transport._listener_error = None
+        waiter = MagicMock()
+        transport._waiters = {7: waiter}
+
+        transport._handle_event("endpoint", ["/messages?session=abc"])
+        assert transport._message_url == "http://localhost:8080/messages?session=abc"
+        assert transport._endpoint_ready.is_set()
+
+        transport._handle_event(
+            "message",
+            [json.dumps({"jsonrpc": "2.0", "id": 7, "result": {"ok": True}})],
+        )
+        response = waiter.put_nowait.call_args.args[0]
+        assert isinstance(response, MCPResponse)
+        assert response.result == {"ok": True}
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "https://localhost:8080/messages",
+            "http://other-host:8080/messages",
+            "http://localhost:8081/messages",
+        ],
+    )
+    def test_sse_rejects_endpoint_outside_configured_origin(self, endpoint):
+        transport = object.__new__(SSETransport)
+        transport._url = "http://localhost:8080/sse"
+        transport._condition = threading.Condition()
+        transport._endpoint_ready = threading.Event()
+        transport._message_url = None
+
+        with pytest.raises(ValueError, match="configured server"):
+            transport._handle_event("endpoint", [endpoint])
+
+        assert transport._message_url is None
+        assert not transport._endpoint_ready.is_set()
+
+    def test_sse_transport_is_distinct_from_streamable_http(self):
+        assert SSETransport is not StreamableHTTPTransport
+
+    def test_sse_transport_connects_posts_and_receives_matching_response(self):
+        import json as json_module
+        from contextlib import contextmanager
+
+        class _SSEResponse:
+            def __init__(self, events):
+                self._events = events
+
+            def raise_for_status(self):
+                return None
+
+            def iter_lines(self):
+                while True:
+                    line = self._events.get()
+                    if line is None:
+                        return
+                    yield line
+
+        class _HTTPResponse:
+            content = b""
+            text = ""
+
+            def raise_for_status(self):
+                return None
+
+        class _HTTPClient:
+            def __init__(self, **_kwargs):
+                self.events = queue.Queue()
+                self.events.put("event: endpoint")
+                self.events.put("data: /messages?session=abc")
+                self.events.put("")
+                self.stream_response = _SSEResponse(self.events)
+                self.posts = []
+
+            @contextmanager
+            def stream(self, method, url, *, headers):
+                assert method == "GET"
+                assert url == "http://localhost:8080/sse"
+                assert headers["Accept"] == "text/event-stream"
+                yield self.stream_response
+
+            def post(self, url, *, json, headers):
+                self.posts.append((url, json, headers))
+                self.events.put("event: message")
+                self.events.put(
+                    "data: "
+                    + json_module.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": json["id"],
+                            "result": {"received": json["method"]},
+                        }
+                    )
+                )
+                self.events.put("")
+                return _HTTPResponse()
+
+            def close(self):
+                self.events.put(None)
+
+        with patch("httpx.Client", _HTTPClient), patch("httpx.Timeout"):
+            transport = SSETransport(
+                "http://localhost:8080/sse",
+                token="token",
+                connect_timeout=1,
+                request_timeout=1,
+            )
+            try:
+                response = transport.send(MCPRequest(method="tools/list", id=8))
+                assert response.result == {"received": "tools/list"}
+                post_url, payload, headers = transport._client.posts[0]
+                assert post_url == "http://localhost:8080/messages?session=abc"
+                assert payload["id"] == 8
+                assert headers["Authorization"] == "Bearer token"
+            finally:
+                transport.close()

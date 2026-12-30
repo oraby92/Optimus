@@ -10,6 +10,8 @@ from ultron.mcp.protocol import MCPError, MCPRequest, MCPResponse
 from ultron.mcp.transport import MCPTransport
 from ultron.tools._stubs import ToolSpec
 
+_MAX_LIST_PAGES = 100
+
 
 class MCPClient:
     """Client that communicates with an MCP server via a transport.
@@ -102,8 +104,7 @@ class MCPClient:
 
         Returns a list of ``ToolSpec`` objects.
         """
-        response = self._send("tools/list")
-        tools = response.result.get("tools", [])
+        tools = self._list_paginated("tools/list", "tools")
         # MCP tools often wrap long-running pentest/scan commands. The default
         # ToolSpec timeout (30s) kills them mid-scan. Bump to 600s — individual
         # MCP servers can shorten via their own protocol if needed.
@@ -116,6 +117,70 @@ class MCPClient:
             )
             for t in tools
         ]
+
+    def _list_paginated(self, method: str, key: str) -> List[Dict[str, Any]]:
+        """Collect all pages from an MCP list method."""
+        items: List[Dict[str, Any]] = []
+        cursor = None
+        seen_cursors: set[str] = set()
+        for page_number in range(_MAX_LIST_PAGES):
+            params = {"cursor": cursor} if cursor is not None else {}
+            result = self._send(method, params).result
+            if not isinstance(result, dict):
+                raise RuntimeError(f"MCP {method} response must be an object")
+            page = result.get(key, [])
+            if not isinstance(page, list):
+                raise RuntimeError(
+                    f"MCP {method} response field '{key}' must be a list"
+                )
+            items.extend(item for item in page if isinstance(item, dict))
+            cursor = result.get("nextCursor")
+            if cursor is None:
+                return items
+            cursor = str(cursor)
+            if cursor in seen_cursors:
+                raise RuntimeError(
+                    f"MCP {method} returned a repeated pagination cursor"
+                )
+            seen_cursors.add(cursor)
+            if page_number + 1 == _MAX_LIST_PAGES:
+                raise RuntimeError(
+                    f"MCP {method} exceeded the {_MAX_LIST_PAGES}-page limit"
+                )
+        return items
+
+    def list_resources(self) -> List[Dict[str, Any]]:
+        """Discover server resources, following any pagination cursors."""
+        return self._list_paginated("resources/list", "resources")
+
+    def list_resource_templates(self) -> List[Dict[str, Any]]:
+        """Discover URI templates for server resources."""
+        return self._list_paginated("resources/templates/list", "resourceTemplates")
+
+    def read_resource(self, uri: str) -> Dict[str, Any]:
+        """Read a resource by its URI."""
+        response = self._send("resources/read", {"uri": uri})
+        if not isinstance(response.result, dict):
+            raise RuntimeError("MCP resources/read response must be an object")
+        return response.result
+
+    def list_prompts(self) -> List[Dict[str, Any]]:
+        """Discover server prompts, following any pagination cursors."""
+        return self._list_paginated("prompts/list", "prompts")
+
+    def get_prompt(
+        self,
+        name: str,
+        arguments: Dict[str, str] | None = None,
+    ) -> Dict[str, Any]:
+        """Render a server prompt with optional arguments."""
+        response = self._send(
+            "prompts/get",
+            {"name": name, "arguments": arguments or {}},
+        )
+        if not isinstance(response.result, dict):
+            raise RuntimeError("MCP prompts/get response must be an object")
+        return response.result
 
     def call_tool(
         self,

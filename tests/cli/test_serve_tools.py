@@ -190,6 +190,27 @@ def test_build_serve_tools_wires_memory_llm_and_channel_deps():
     assert "blue Beetle" in retrieved.content
 
 
+def test_serve_tool_filter_accepts_mcp_remote_name():
+    from unittest.mock import MagicMock
+
+    from ultron.cli.serve import _build_serve_tools
+
+    config = UltronConfig()
+    config.tools.enabled = "lookup"
+    mcp_tool = MagicMock()
+    mcp_tool.spec.name = "knowledge__lookup"
+    mcp_tool.remote_name = "lookup"
+
+    tools = _build_serve_tools(
+        config,
+        engine=MagicMock(),
+        model_name="test-model",
+        managed_mcp_tools=[mcp_tool],
+    )
+
+    assert tools == [mcp_tool]
+
+
 def test_serve_injects_memory_and_channel_backends_into_resolved_tools(
     tmp_path, monkeypatch
 ):

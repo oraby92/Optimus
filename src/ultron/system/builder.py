@@ -520,7 +520,10 @@ class SystemBuilder:
                         self._mcp_tools.extend(external_tools)
                         if tool_names:
                             external_tools = [
-                                t for t in external_tools if t.spec.name in tool_names
+                                t
+                                for t in external_tools
+                                if t.spec.name in tool_names
+                                or getattr(t, "remote_name", None) in tool_names
                             ]
                         tools.extend(external_tools)
                     except Exception as exc:
@@ -688,26 +691,18 @@ class SystemBuilder:
         import json
 
         from ultron.mcp.client import MCPClient
-        from ultron.mcp.transport import StdioTransport, StreamableHTTPTransport
+        from ultron.mcp.loader import create_mcp_transport
         from ultron.tools.mcp_adapter import MCPToolProvider
 
         cfg = json.loads(server_cfg) if isinstance(server_cfg, str) else server_cfg
         name = cfg.get("name", "<unnamed>")
-        url = cfg.get("url")
-        # Bearer token from config — needed by authenticated MCP servers
-        # like Home Assistant. None / empty string skips the header. #461.
-        token = cfg.get("token")
-        command = cfg.get("command", "")
-        args = cfg.get("args", [])
-
-        if url:
-            transport = StreamableHTTPTransport(url=url, token=token)
-        elif command:
-            transport = StdioTransport(command=[command] + args)
-        else:
+        try:
+            transport = create_mcp_transport(cfg)
+        except ValueError as exc:
             logger.warning(
-                "MCP server '%s' has neither 'url' nor 'command' — skipping",
+                "MCP server '%s' has neither a usable URL nor command: %s",
                 name,
+                exc,
             )
             return []
 
@@ -736,14 +731,24 @@ class SystemBuilder:
         self._mcp_clients.append(client)
 
         provider = MCPToolProvider(client)
-        discovered = provider.discover()
+        discovered = provider.discover(server_name=str(name))
 
         include_tools = set(cfg.get("include_tools", []))
         exclude_tools = set(cfg.get("exclude_tools", []))
         if include_tools:
-            discovered = [t for t in discovered if t.spec.name in include_tools]
+            discovered = [
+                t
+                for t in discovered
+                if t.spec.name in include_tools
+                or getattr(t, "remote_name", None) in include_tools
+            ]
         if exclude_tools:
-            discovered = [t for t in discovered if t.spec.name not in exclude_tools]
+            discovered = [
+                t
+                for t in discovered
+                if t.spec.name not in exclude_tools
+                and getattr(t, "remote_name", None) not in exclude_tools
+            ]
 
         logger.info(
             "Discovered %d tools from MCP server '%s'",

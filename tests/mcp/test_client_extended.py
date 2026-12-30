@@ -174,3 +174,62 @@ class TestCallTool:
 
         req = mock_transport.send.call_args[0][0]
         assert req.params == {"name": "ping", "arguments": {}}
+
+
+class TestResourcesAndPrompts:
+    def test_list_resources_follows_pagination(self, mock_transport):
+        mock_transport.send.side_effect = [
+            MCPResponse(
+                result={
+                    "resources": [{"uri": "file:///one", "name": "one"}],
+                    "nextCursor": "page-2",
+                }
+            ),
+            MCPResponse(result={"resources": [{"uri": "file:///two", "name": "two"}]}),
+        ]
+
+        resources = MCPClient(mock_transport).list_resources()
+
+        assert [resource["name"] for resource in resources] == ["one", "two"]
+        first, second = [call.args[0] for call in mock_transport.send.call_args_list]
+        assert first.method == "resources/list"
+        assert first.params == {}
+        assert second.params == {"cursor": "page-2"}
+
+    def test_read_resource_and_get_prompt(self, mock_transport):
+        mock_transport.send.side_effect = [
+            MCPResponse(result={"contents": [{"uri": "file:///one", "text": "data"}]}),
+            MCPResponse(
+                result={"messages": [{"role": "user", "content": {"text": "Hi"}}]}
+            ),
+        ]
+        client = MCPClient(mock_transport)
+
+        assert client.read_resource("file:///one")["contents"][0]["text"] == "data"
+        prompt = client.get_prompt("hello", {"name": "Ada"})
+        assert prompt["messages"][0]["role"] == "user"
+
+        read_request, prompt_request = [
+            call.args[0] for call in mock_transport.send.call_args_list
+        ]
+        assert read_request.method == "resources/read"
+        assert read_request.params == {"uri": "file:///one"}
+        assert prompt_request.method == "prompts/get"
+        assert prompt_request.params == {
+            "name": "hello",
+            "arguments": {"name": "Ada"},
+        }
+
+    def test_list_pagination_is_bounded(self, mock_transport):
+        def next_page(request):
+            page_number = mock_transport.send.call_count
+            return MCPResponse(
+                result={"tools": [], "nextCursor": f"next-{page_number}"}
+            )
+
+        mock_transport.send.side_effect = next_page
+
+        with pytest.raises(RuntimeError, match="100-page limit"):
+            MCPClient(mock_transport).list_tools()
+
+        assert mock_transport.send.call_count == 100

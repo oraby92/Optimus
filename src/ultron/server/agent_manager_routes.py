@@ -708,7 +708,7 @@ def _get_mcp_tools_locked(
         return openai_tools, adapters_by_name
 
     from ultron.mcp.client import MCPClient
-    from ultron.mcp.transport import StdioTransport, StreamableHTTPTransport
+    from ultron.mcp.loader import create_mcp_transport
     from ultron.tools.mcp_adapter import MCPToolProvider
 
     try:
@@ -723,25 +723,10 @@ def _get_mcp_tools_locked(
     for server_cfg in server_list:
         cfg = server_cfg
         name = cfg.get("name", "<unnamed>")
-        url = cfg.get("url")
-        # Bearer token from config — mirrors the builder.py fix for #461.
-        token = cfg.get("token")
-        command = cfg.get("command", "")
-        args = cfg.get("args", [])
 
         client = None
         try:
-            if url:
-                transport = StreamableHTTPTransport(url=url, token=token)
-            elif command:
-                transport = StdioTransport(command=[command] + args)
-            else:
-                logger.warning(
-                    "MCP server '%s' has neither 'url' nor 'command' — skipping",
-                    name,
-                )
-                continue
-
+            transport = create_mcp_transport(cfg)
             client = MCPClient(transport)
             if not _register_mcp_client(app_state, client):
                 client.close()
@@ -750,15 +735,25 @@ def _get_mcp_tools_locked(
             client.initialize()
 
             provider = MCPToolProvider(client)
-            discovered = provider.discover()
+            discovered = provider.discover(server_name=str(name))
 
             # Per-server tool filtering
             include_tools = set(cfg.get("include_tools", []))
             exclude_tools = set(cfg.get("exclude_tools", []))
             if include_tools:
-                discovered = [t for t in discovered if t.spec.name in include_tools]
+                discovered = [
+                    t
+                    for t in discovered
+                    if t.spec.name in include_tools
+                    or getattr(t, "remote_name", None) in include_tools
+                ]
             if exclude_tools:
-                discovered = [t for t in discovered if t.spec.name not in exclude_tools]
+                discovered = [
+                    t
+                    for t in discovered
+                    if t.spec.name not in exclude_tools
+                    and getattr(t, "remote_name", None) not in exclude_tools
+                ]
 
             staged: list[tuple[Any, Any]] = []
             staged_names = set(adapters_by_name)

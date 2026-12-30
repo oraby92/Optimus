@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 if TYPE_CHECKING:
     from ultron.core.types import ToolSpec  # noqa: F401
@@ -29,6 +29,57 @@ if TYPE_CHECKING:
     from ultron.tools._stubs import BaseTool
 
 logger = logging.getLogger(__name__)
+
+
+def create_mcp_transport(server_cfg: Mapping[str, Any]) -> Any:
+    """Create the configured MCP transport for one validated server entry."""
+    transport_name = str(server_cfg.get("transport") or "").strip().lower()
+    url = server_cfg.get("url")
+    command = server_cfg.get("command")
+    token = server_cfg.get("token")
+    headers = server_cfg.get("headers")
+    if headers is not None and (
+        not isinstance(headers, Mapping)
+        or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in headers.items()
+        )
+    ):
+        raise ValueError("MCP server headers must be a string-to-string object")
+
+    if transport_name == "stdio" or (not transport_name and not url and command):
+        if not command:
+            raise ValueError("MCP stdio transport requires a command")
+        from ultron.mcp.transport import StdioTransport
+
+        args = server_cfg.get("args", [])
+        if not isinstance(args, list) or any(not isinstance(arg, str) for arg in args):
+            raise ValueError("MCP stdio args must be a list of strings")
+        return StdioTransport(command=[str(command), *args])
+
+    if transport_name in {"", "http", "streamable-http", "streamable_http", "sse"}:
+        if not url:
+            raise ValueError(f"MCP {transport_name or 'HTTP'} transport requires a URL")
+        from ultron.mcp.transport import SSETransport, StreamableHTTPTransport
+
+        if not token and not any(
+            name.lower() == "authorization" for name in headers or {}
+        ):
+            from ultron.mcp.oauth import get_access_token
+
+            token = get_access_token(str(url))
+
+        kwargs: dict[str, Any] = {"url": str(url), "token": token}
+        if headers:
+            kwargs["headers"] = dict(headers)
+        transport_cls = (
+            SSETransport if transport_name == "sse" else StreamableHTTPTransport
+        )
+        return transport_cls(**kwargs)
+
+    if transport_name == "stdio":
+        raise ValueError("MCP stdio transport requires a command")
+    raise ValueError(f"Unsupported MCP transport: {transport_name}")
 
 
 def load_mcp_tools_from_config(
@@ -88,31 +139,19 @@ def load_mcp_tools_from_config(
     # cheaply from CLI startup paths without dragging in the heavy MCP
     # client stack until something actually wants to discover tools.
     from ultron.mcp.client import MCPClient
-    from ultron.mcp.transport import StdioTransport, StreamableHTTPTransport
     from ultron.tools.mcp_adapter import MCPToolProvider
 
     tools: list["BaseTool"] = []
     clients: list["MCPClient"] = []
 
     for server_cfg in server_list:
+        name = "<unparsed>"
         try:
             cfg = json.loads(server_cfg) if isinstance(server_cfg, str) else server_cfg
+            if not isinstance(cfg, Mapping):
+                raise ValueError("MCP server entry must be an object")
             name = cfg.get("name", "<unnamed>")
-            url = cfg.get("url")
-            token = cfg.get("token")
-            command = cfg.get("command", "")
-            args = cfg.get("args", [])
-
-            if url:
-                transport = StreamableHTTPTransport(url=url, token=token)
-            elif command:
-                transport = StdioTransport(command=[command] + args)
-            else:
-                logger.warning(
-                    "MCP server '%s' has neither 'url' nor 'command' — skipping",
-                    name,
-                )
-                continue
+            transport = create_mcp_transport(cfg)
 
             client = MCPClient(transport)
             try:
@@ -138,16 +177,31 @@ def load_mcp_tools_from_config(
             clients.append(client)
 
             provider = MCPToolProvider(client)
-            discovered = provider.discover()
+            discovered = provider.discover(server_name=str(name))
 
             include_tools = set(cfg.get("include_tools", []))
             exclude_tools = set(cfg.get("exclude_tools", []))
             if include_tools:
-                discovered = [t for t in discovered if t.spec.name in include_tools]
+                discovered = [
+                    t
+                    for t in discovered
+                    if t.spec.name in include_tools
+                    or getattr(t, "remote_name", None) in include_tools
+                ]
             if exclude_tools:
-                discovered = [t for t in discovered if t.spec.name not in exclude_tools]
+                discovered = [
+                    t
+                    for t in discovered
+                    if t.spec.name not in exclude_tools
+                    and getattr(t, "remote_name", None) not in exclude_tools
+                ]
             if allowed_names:
-                discovered = [t for t in discovered if t.spec.name in allowed_names]
+                discovered = [
+                    t
+                    for t in discovered
+                    if t.spec.name in allowed_names
+                    or getattr(t, "remote_name", None) in allowed_names
+                ]
 
             tools.extend(discovered)
             logger.info(
@@ -156,7 +210,7 @@ def load_mcp_tools_from_config(
         except Exception as exc:  # per-server isolation
             logger.warning(
                 "Failed to discover MCP tools from '%s': %s",
-                cfg.get("name", "<unnamed>") if "cfg" in locals() else "<unparsed>",
+                name,
                 exc,
             )
             continue

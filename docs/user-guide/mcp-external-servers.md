@@ -6,10 +6,10 @@ Ultron can extend agent capabilities by connecting to external [Model Context Pr
 
 When Ultron starts, it reads the `[tools.mcp]` section in `config.toml`. For each configured server, it:
 
-1. Opens a connection using the appropriate transport (Streamable HTTP or stdio).
+1. Opens a connection using the configured transport (stdio, legacy HTTP+SSE, or Streamable HTTP).
 2. Performs the MCP initialize handshake (protocol version negotiation and `initialized` notification).
-3. Discovers available tools via `tools/list`.
-4. Wraps each discovered tool as a standard `BaseTool` so agents can call them like any built-in tool.
+3. Discovers available tools, resources, and prompts.
+4. Wraps tools as standard agent tools; resources and prompts are exposed through server-scoped read/render tools.
 
 If a server is unreachable or returns an error, Ultron logs a warning and continues loading the remaining servers. One broken server does not prevent other tools from being available.
 
@@ -37,7 +37,8 @@ servers = "mcp-servers.json"
 [
   {
     "name": "homeassistant",
-    "url": "http://172.16.3.1:9583/private_abc123"
+    "url": "http://172.16.3.1:9583/private_abc123",
+    "headers": {"X-Client": "openultron"}
   },
   {
     "name": "database",
@@ -66,8 +67,10 @@ Each server object supports the following fields:
 | Field            | Type           | Required | Description                                              |
 |------------------|----------------|----------|----------------------------------------------------------|
 | `name`           | string         | No       | Human-readable name used in log messages. Defaults to `<unnamed>`. |
-| `url`            | string         | No*      | URL for Streamable HTTP transport.                       |
-| `token`          | string         | No       | Bearer token sent as `Authorization: Bearer <token>` with Streamable HTTP (e.g. a Home Assistant long-lived access token). Keep a file-based `servers` config owner-readable only (`chmod 600`) when it holds tokens. |
+| `url`            | string         | No*      | URL for Streamable HTTP or HTTP+SSE transport.            |
+| `transport`      | string         | No       | `stdio`, `sse`, or `streamable_http`; inferred from `command` or `url` when omitted. |
+| `token`          | string         | No       | Bearer token sent as `Authorization: Bearer <token>` with HTTP transports (e.g. a Home Assistant long-lived access token). Keep a file-based `servers` config owner-readable only (`chmod 600`) when it holds tokens. |
+| `headers`        | object         | No       | Additional HTTP request headers for authenticated or customized servers. An explicit `Authorization` header takes precedence over `token`. |
 | `command`         | string         | No*      | Command to launch a stdio-based MCP server.              |
 | `args`           | list of strings| No       | Arguments passed to the stdio command.                   |
 | `include_tools`  | list of strings| No       | Whitelist of tool names to import. Only these tools are loaded. |
@@ -76,6 +79,9 @@ Each server object supports the following fields:
 *Either `url` or `command` must be provided. If neither is set, the server is skipped with a warning.
 
 When both `include_tools` and `exclude_tools` are specified, the whitelist is applied first, then the blacklist filters the result.
+External tools are exposed as `<serverName>__<toolName>` to prevent collisions.
+The configured server `name` should therefore be stable and unique. Filters
+continue to use the original names advertised by that server.
 
 ## Examples
 
@@ -154,14 +160,17 @@ Used when the `url` field is set. The transport sends JSON-RPC requests as HTTP 
 - Connect timeout: 10 seconds
 - Request timeout: 60 seconds
 
+### Legacy HTTP+SSE
+
+Set `transport = "sse"` and provide the server's SSE endpoint URL. Ultron
+maintains the event stream, posts requests to the message endpoint advertised by
+the server, and reconnects the stream after a disconnect.
+
 ### Stdio
 
 Used when the `command` field is set. Ultron spawns the command as a subprocess and communicates via JSON-RPC lines on stdin/stdout.
 
 **When to use:** Local MCP servers distributed as CLI tools, development/testing, servers that require filesystem access on the same machine.
-
-!!! info "SSETransport alias"
-    `SSETransport` is provided as a backward-compatible alias for `StreamableHTTPTransport`. Both refer to the same implementation.
 
 ## Error Handling
 
@@ -171,6 +180,7 @@ Ultron handles MCP server failures gracefully:
 - **Timeout:** HTTP requests time out after 60 seconds. The server is skipped with a warning.
 - **Invalid config:** If the `servers` JSON is malformed or a server entry has neither `url` nor `command`, a warning is logged and that entry is skipped.
 - **Tool discovery failure:** If `tools/list` fails on a server, the error is caught and the server is skipped.
+- **Resource/prompt discovery failure:** A failure to list resources or prompts is logged without dropping that server's discovered tools.
 - **Runtime tool call failure:** If a tool call to an external MCP server fails at runtime, it returns a `ToolResult` with `success=False` and the error message.
 
 No single server failure causes Ultron to crash or prevents other tools from working.

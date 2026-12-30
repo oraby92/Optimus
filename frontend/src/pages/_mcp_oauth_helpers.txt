@@ -1,0 +1,11 @@
+  }
+
+  function exchangeTokenAndStore(server: McpServerLike, code?: string): void {
+    // Token already exchanged and stored by startOAuthFlow in popup message handler
+  }
+
+  function refreshServerStatus(serverId: string): void {
+    // Status will be updated via effect when form data changes
+  }
+
+  const handleDelete = (id: string) => {

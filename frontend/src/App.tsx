@@ -3,6 +3,7 @@ import { Routes, Route } from 'react-router';
 import { Layout } from './components/Layout';
 import { lazyPage } from './components/lazyPage';
 import { UltronPage } from './pages/UltronPage';
+import PluginsPage from './pages/PluginsPage';
 import { CommandPalette } from './components/CommandPalette';
 import { SetupScreen } from './components/SetupScreen';
 import { Toaster } from './components/ui/sonner';
@@ -205,6 +206,7 @@ export default function App() {
           <Route path="agents" element={<AgentsPage />} />
           <Route path="logs" element={<LogsPage />} />
         </Route>
+        <Route path="/plugins" element={<PluginsPage />} />
         {/* Full-screen, outside the sidebar layout. */}
         <Route path="ultron" element={<UltronPage />} />
       </Routes>
