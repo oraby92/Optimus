@@ -103,6 +103,11 @@ once.
 - On Windows and macOS, Ultron could refuse to start after a crash ("Another server is
   already registered") when the system had given the old server's process number to
   another program. `ultron stop` could also close that program.
+- `ultron self-update` stops a running server first and starts it again on the
+  same address afterwards, so the app never keeps serving modules that are no
+  longer on disk. It refuses to update over uncommitted changes unless you pass
+  `--force`, runs `npm ci` in `frontend/` when the update moved the HUD's
+  lockfile, and says what to run when npm is not installed.
 
 ## [1.1.0] - 2026-12-14 · Neural orb
 
