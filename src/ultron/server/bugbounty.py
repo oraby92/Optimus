@@ -32,11 +32,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 from ultron.core.paths import get_config_dir
+from ultron.security.ssrf import check_ssrf
 
 logger = logging.getLogger(__name__)
 
@@ -299,30 +300,79 @@ def _subdomains(host: str, data: dict[str, Any]) -> list[str]:
     return sorted(h for h in found if _in_scope(h, data)[0])[:50]
 
 
+_MAX_REDIRECTS = 5
+_MAX_PROBE_BYTES = 2 * 1024 * 1024  # 2 MiB cap for recon header/title probing
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _validate_probe_url(url: str) -> str | None:
+    """Validate a recon probe URL before fetching.
+
+    Returns an error string if the URL must be blocked, or ``None`` if safe.
+    """
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return f"Disallowed scheme: {parsed.scheme or '(none)'}"
+    if not parsed.hostname:
+        return "No hostname in URL"
+    return check_ssrf(url)
+
+
+def _read_capped(response: httpx.Response, max_bytes: int = _MAX_PROBE_BYTES) -> bytes:
+    """Read at most *max_bytes* from a streamed HTTP response."""
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_bytes():
+        remaining = max_bytes - total
+        if remaining <= 0:
+            break
+        if len(chunk) > remaining:
+            chunks.append(chunk[:remaining])
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
 def _probe(url: str) -> dict[str, Any] | None:
+    current_url = url
     try:
-        r = httpx.get(
-            url,
+        with httpx.Client(
             timeout=15,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={"User-Agent": "Mozilla/5.0 (Ultron bug-bounty recon)"},
-        )
+        ) as client:
+            for _ in range(_MAX_REDIRECTS + 1):
+                err = _validate_probe_url(current_url)
+                if err is not None:
+                    logger.debug("Blocked probe URL %s: %s", current_url, err)
+                    return None
+                with client.stream("GET", current_url) as r:
+                    if r.status_code in _REDIRECT_STATUSES:
+                        location = r.headers.get("location", "")
+                        if location:
+                            current_url = urljoin(current_url, location)
+                            continue
+                    body = _read_capped(r, _MAX_PROBE_BYTES)
+                    text = body.decode(r.encoding or "utf-8", errors="replace")
+                    title = ""
+                    m = re.search(r"<title[^>]*>(.*?)</title>", text[:20000], re.I | re.S)
+                    if m:
+                        title = re.sub(r"\s+", " ", m.group(1)).strip()[:120]
+                    return {
+                        "url": str(r.url),
+                        "status": r.status_code,
+                        "server": r.headers.get("server", ""),
+                        "powered_by": r.headers.get("x-powered-by", ""),
+                        "title": title,
+                        "missing_headers": [
+                            label for h, label in _SEC_HEADERS.items() if h not in r.headers
+                        ],
+                    }
     except Exception:
         return None
-    title = ""
-    m = re.search(r"<title[^>]*>(.*?)</title>", r.text[:20000], re.I | re.S)
-    if m:
-        title = re.sub(r"\s+", " ", m.group(1)).strip()[:120]
-    return {
-        "url": str(r.url),
-        "status": r.status_code,
-        "server": r.headers.get("server", ""),
-        "powered_by": r.headers.get("x-powered-by", ""),
-        "title": title,
-        "missing_headers": [
-            label for h, label in _SEC_HEADERS.items() if h not in r.headers
-        ],
-    }
+    logger.debug("Probe exceeded %d redirects for %s", _MAX_REDIRECTS, url)
+    return None
 
 
 def _recon(host: str, data: dict[str, Any], deep: bool) -> dict[str, Any]:
