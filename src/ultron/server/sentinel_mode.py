@@ -8,6 +8,7 @@ wake-word conversations.
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
@@ -46,6 +47,49 @@ def look() -> str:
 def set_look(value: str) -> None:
     _FILE.parent.mkdir(parents=True, exist_ok=True)
     _FILE.write_text(json.dumps({"look": value}))
+
+
+_ACCENT_FILE = get_config_dir() / "ultron-accent.json"
+
+
+def accent() -> str:
+    """The Ultron window's theme colour ("#rrggbb"), or "" before one is known."""
+    try:
+        color = json.loads(_ACCENT_FILE.read_text())["color"]
+        return color if re.fullmatch(r"#[0-9a-f]{6}", color) else ""
+    except Exception:
+        return ""
+
+
+def set_accent(color: str) -> bool:
+    color = color.strip().lower()
+    if not re.fullmatch(r"#[0-9a-f]{6}", color):
+        return False
+    _ACCENT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _ACCENT_FILE.write_text(json.dumps({"color": color}))
+    return True
+
+
+_ORB_FILE = get_config_dir() / "ultron-orb.json"
+
+
+def orb() -> dict[str, Any]:
+    """The floating orb's settings: shown (None: never chosen here), its name, and the
+    name's size in percent."""
+    saved: dict[str, Any] = {}
+    try:
+        saved = json.loads(_ORB_FILE.read_text())
+    except Exception:
+        pass
+    out = {"show": None, "label": True, "label_size": 100}
+    return {**out, **{k: v for k, v in saved.items() if k in out}}
+
+
+def set_orb(**changes: Any) -> dict[str, Any]:
+    new = {**orb(), **{k: v for k, v in changes.items() if v is not None}}
+    _ORB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _ORB_FILE.write_text(json.dumps(new))
+    return new
 
 
 def set_presence(state: str) -> None:

@@ -16,6 +16,10 @@ press **Pair my phone** and open the web app's code with the phone's camera. Onl
 app's files load without the pairing key, and the key opens only Ultron's own routes.
 See the [phone web app guide](docs/user-guide/phone.md).
 
+**Floating orb.** Truly see-through on Windows, an animation when it is carried, and
+settings to hide it, hide its name or change the name's size.
+It follows the colour picked in Settings.
+
 **Faster voice.** Hands-free with the local ears writes your sentence down while you
 pause, and answers as soon as it reads as finished instead of always waiting the full
 pause. The first words are spoken sooner.

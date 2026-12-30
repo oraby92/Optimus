@@ -3051,6 +3051,39 @@ def ultron_sentinel(request: Request, on: bool = True) -> dict[str, Any]:
     return sentinel_mode.presence()
 
 
+@ultron_router.post("/v1/ultron/accent")
+def ultron_accent(request: Request, color: str) -> dict[str, str]:
+    """The Ultron window reports its theme colour, for the desktop app's floating orb."""
+    _check(request)
+    from ultron.server import sentinel_mode
+
+    sentinel_mode.set_accent(color)
+    return {"accent": sentinel_mode.accent()}
+
+
+class _Orb(BaseModel):
+    show: bool | None = None
+    label: bool | None = None
+    label_size: int | None = Field(None, ge=50, le=200)
+
+
+@ultron_router.get("/v1/ultron/orb")
+def ultron_orb(request: Request) -> dict[str, Any]:
+    _check(request)
+    from ultron.server import sentinel_mode
+
+    return sentinel_mode.orb()
+
+
+@ultron_router.post("/v1/ultron/orb")
+def ultron_set_orb(req: _Orb, request: Request) -> dict[str, Any]:
+    """The floating desktop orb: shown or not, its name, and the name's size."""
+    _check(request, json_body=True)
+    from ultron.server import sentinel_mode
+
+    return sentinel_mode.set_orb(**req.model_dump())
+
+
 def machine_stats(sample: float | None = None) -> dict[str, Any]:
     """CPU, RAM, GPU (NVIDIA), the brain's model and speed, and uptime."""
     import shutil
@@ -3647,6 +3680,8 @@ def ultron_events(
         "events": assistant_tools.pop_events() if take else [],
         "hud_listening": hud_listening(),
         "look": sentinel_mode.look(),
+        "accent": sentinel_mode.accent(),
+        "orb": sentinel_mode.orb(),
         "restart_at": _RESTART["at"],
         "voice_setup_at": _VOICE_SETUP["at"],
         "vision_at": _VISION["at"],

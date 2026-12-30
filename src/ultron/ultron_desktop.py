@@ -1119,7 +1119,27 @@ def float_hud(on: bool) -> None:
         _HUD_RECT.clear()
 
 
-def orb_frames(state: str, size: int):
+ORB_RED = "#ff2a1f"  # the colour the orb's frames were rendered in
+
+
+def tint_orb(im, accent: str):  # noqa: ANN001, ANN201
+    """An orb frame turned from Ultron red to the theme colour; its glow and shading stay."""
+    import colorsys
+
+    from PIL import Image
+
+    def hue(c: str) -> float:
+        return colorsys.rgb_to_hsv(*(int(c[i : i + 2], 16) / 255 for i in (1, 3, 5)))[0]
+
+    if not re.fullmatch(r"#[0-9a-f]{6}", accent) or accent == ORB_RED:
+        return im
+    turn = round((hue(accent) - hue(ORB_RED)) * 256)
+    h, s, v = im.convert("RGB").convert("HSV").split()
+    rgb = Image.merge("HSV", (h.point(lambda x: (x + turn) % 256), s, v)).convert("RGB")
+    return Image.merge("RGBA", (*rgb.split(), im.getchannel("A")))
+
+
+def orb_frames(state: str, size: int, accent: str = ""):
     """The floating orb: loops rendered from the HUD's v3 neural orb (scripts/make_widget_orb.py)."""
     from PIL import Image, ImageOps, ImageSequence
 
@@ -1141,6 +1161,8 @@ def orb_frames(state: str, size: int):
                     "RGBA",
                     (*ImageOps.grayscale(f).convert("RGB").split(), f.getchannel("A")),
                 )
+            elif look != "error":  # an error stays red whatever the theme
+                f = tint_orb(f, accent)
             frames.append(f)
     return frames
 
@@ -1188,9 +1210,11 @@ class Widget:
         self.SIZE = round(96 * dpi / 96)  # same look at any display scale
         self.win = tk.Toplevel(self.root)
         self.win.overrideredirect(True)
-        self.win.attributes("-topmost", True, "-alpha", 0.4)
-        if IS_WIN:  # Tk has no see-through colour on X11
-            self.win.attributes("-transparentcolor", self.KEY)
+        self.win.attributes("-topmost", True)
+        if (
+            not IS_WIN
+        ):  # Windows draws the orb itself, see-through per pixel (orb_window)
+            self.win.attributes("-alpha", 0.4)
         self.win.configure(bg=self.KEY)
         self.LABEL_H = round(self.SIZE * 0.3)
         self.canvas = tk.Canvas(
@@ -1209,7 +1233,7 @@ class Widget:
         self.canvas.create_text(
             self.SIZE // 2 + 1, ty + 1, text="ULTRON", fill="#1a0202", font=font
         )
-        self.canvas.create_text(
+        self.label = self.canvas.create_text(
             self.SIZE // 2, ty, text="ULTRON", fill="#ff3b2e", font=font
         )
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
@@ -1225,10 +1249,37 @@ class Widget:
             min(max(vy, y), vy + vh - self.SIZE),
         )
         self.win.geometry(f"{self.SIZE}x{self.SIZE + self.LABEL_H}+{x}+{y}")
+        self.screen = (vx, vy, vw, vh)
+        from ultron import orb_window
+
+        self.motion = orb_window.Motion(x, y)  # the orb's top left corner
+        self.moving, self.moved_at, self.tags = False, 0.0, {}
+        self.picture = None  # (frame, name tag, opacity) on screen now
         self.frames: dict[str, list] = {}
         self.tick, self.press, self.shown = 0, None, None
-        # Rendering all looks takes a few seconds, so do it off the UI thread.
         self.pil: dict[str, list] = {}
+        self.accent = None
+        self._recolor()
+        if IS_WIN:  # Pilot (and its pill) is Windows-only for now
+            self._pill_init(tk, sw)
+        self.menu = tk.Menu(self.win, tearoff=0)
+        self.menu.add_command(label="Open Ultron", command=open_hud)
+        self.menu.add_command(label="Hide this widget", command=app.toggle_widget)
+        for ev, fn in (
+            ("<ButtonPress-1>", self._down),
+            ("<B1-Motion>", self._drag),
+            ("<ButtonRelease-1>", self._up),
+            ("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root)),
+        ):
+            self.canvas.bind(ev, fn)
+        self._frame()
+
+    def _recolor(self) -> None:
+        """Draw every look in the theme colour. It takes a few seconds, so off the UI
+        thread; the old colour stays up until the new frames are ready."""
+        accent = self.accent = self.app.accent
+        fresh: dict[str, list] = {}
+        first = not self.pil
 
         def render():
             try:
@@ -1243,24 +1294,20 @@ class Widget:
                     "error",
                     "failed",
                 ):
-                    self.pil[st] = orb_frames(st, self.SIZE)
+                    fresh[st] = orb_frames(st, self.SIZE, accent)
+                    if IS_WIN:
+                        from ultron import orb_window
+
+                        fresh[st] = [orb_window.glow(f) for f in fresh[st]]
+                    if first and self.accent == accent:
+                        self.pil[st] = fresh[st]
+                if self.accent == accent:  # not changed again meanwhile
+                    self.redrawn = fresh
             except Exception:
                 log.exception("Orb rendering failed")
 
+        self.redrawn = None
         threading.Thread(target=render, daemon=True, name="ultron-orb").start()
-        if IS_WIN:  # Pilot (and its pill) is Windows-only for now
-            self._pill_init(tk, sw)
-        self.menu = tk.Menu(self.win, tearoff=0)
-        self.menu.add_command(label="Open Ultron", command=open_hud)
-        self.menu.add_command(label="Hide this widget", command=app.toggle_widget)
-        for ev, fn in (
-            ("<ButtonPress-1>", self._down),
-            ("<B1-Motion>", self._drag),
-            ("<ButtonRelease-1>", self._up),
-            ("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root)),
-        ):
-            self.canvas.bind(ev, fn)
-        self._frame()
 
     def _pill_init(self, tk, sw: int) -> None:  # noqa: ANN001
         """Pilot mode's pill (drawn by pilot_pill): top centre, see-through to clicks."""
@@ -1308,7 +1355,65 @@ class Widget:
         self.pill_img = ImageTk.PhotoImage(img)  # kept: Tk drops unreferenced images
         self.pill_label.configure(image=self.pill_img)
 
+    def _tag(self):
+        """The name under the orb in the chosen size, or None when it is switched off."""
+        look = self.app.orb
+        if not look.get("label", True):
+            return None
+        percent = min(200, max(50, int(look.get("label_size") or 100)))
+        red = self.accent in ("", None, ORB_RED)
+        key = (percent, "#ff3b2e" if red else self.accent)
+        if key not in self.tags:
+            from ultron import orb_window
+
+            px = round(-widget_label_font(self.SIZE)[1] * percent / 100)
+            self.tags = {key: orb_window.name_tag(px, key[1])}
+        return self.tags[key]
+
+    def _draw(self, frame, alpha: float) -> None:  # noqa: ANN001
+        """Windows: the orb and its name as one see-through picture."""
+        from ultron import orb_window
+
+        now = (id(frame), id(tag := self._tag()), alpha)
+        if now == self.picture and not self.moving:
+            return
+        self.picture, self.last_frame = now, (frame, alpha)
+        image, cx, cy = orb_window.compose(frame, tag, self.motion)
+        half = self.SIZE / 2
+        x, y = round(self.motion.x + half - cx), round(self.motion.y + half - cy)
+        size = f"{image.width}x{image.height}"
+        if size != self.size_now:  # so Tk gets the mouse over all of it
+            self.size_now = size
+            self.win.geometry(f"{size}+{x}+{y}")
+            self.canvas.configure(width=image.width, height=image.height)
+            self.win.update_idletasks()
+        orb_window.show(self.win.winfo_id(), image, x, y, alpha)
+
+    size_now = ""
+    last_frame = None
+
+    def _move(self) -> None:
+        """One animation step while the orb is carried or settling (about 60 a second)."""
+        if self.app.done:
+            return
+        now = time.perf_counter()
+        self.motion.step(now - self.moved_at)
+        self.moved_at = now
+        self.moving = not self.motion.still
+        if self.last_frame:
+            self.picture = None
+            self._draw(*self.last_frame)
+        if self.moving:
+            self.win.after(12, self._move)
+        else:
+            self.app.s["widget_pos"] = [round(self.motion.x), round(self.motion.y)]
+            save_settings(self.app.s)
+
     def _down(self, e):
+        if IS_WIN:
+            m = self.motion
+            self.press = [e.x_root, e.y_root, round(m.x), round(m.y), False]
+            return
         self.press = [e.x_root, e.y_root, self.win.winfo_x(), self.win.winfo_y(), False]
 
     def _drag(self, e):
@@ -1316,10 +1421,26 @@ class Widget:
         dx, dy = e.x_root - x0, e.y_root - y0
         if moved or abs(dx) + abs(dy) > 4:
             self.press[4] = True
-            self.win.geometry(f"+{wx + dx}+{wy + dy}")
+            if not IS_WIN:
+                self.win.geometry(f"+{wx + dx}+{wy + dy}")
+                return
+            from ultron import orb_window
+
+            m = self.motion
+            m.tx, m.ty, m.held = wx + dx, wy + dy, True
+            if not orb_window.animations_on():
+                m.x, m.y = m.tx, m.ty
+            if not self.moving:
+                self.moving, self.moved_at = True, time.perf_counter()
+                self._move()
 
     def _up(self, _e):
-        if self.press and self.press[4]:
+        if self.press and self.press[4] and IS_WIN:
+            m, (vx, vy, vw, vh) = self.motion, self.screen
+            m.held = False  # it settles where it was let go, never off the screen
+            m.tx = min(max(vx, m.tx), vx + vw - self.SIZE)
+            m.ty = min(max(vy, m.ty), vy + vh - self.SIZE)
+        elif self.press and self.press[4]:
             self.app.s["widget_pos"] = [self.win.winfo_x(), self.win.winfo_y()]
             save_settings(self.app.s)
         else:
@@ -1332,12 +1453,37 @@ class Widget:
             return
         if IS_WIN:
             self._pill_frame()
+        if self.app.accent != self.accent:
+            self._recolor()
+        if self.redrawn is not None:
+            self.pil, self.redrawn = self.redrawn, None
+            self.frames.clear()
+            red = self.accent in ("", ORB_RED)
+            self.canvas.itemconfigure(
+                self.label, fill="#ff3b2e" if red else self.accent
+            )
         state = self.app.state or "starting"
         visible = self.app.s.get("widget", True)
         if visible != self.shown:
             (self.win.deiconify if visible else self.win.withdraw)()
             self.shown = visible
         if visible:
+            if IS_WIN:
+                from ctypes import wintypes
+
+                frames = self.pil.get(state) or self.pil.get("idle")
+                if frames:
+                    self.tick += 1
+                    i = self.tick if state in self.ACTIVE else self.tick // 2
+                    self._draw(frames[i % len(frames)], self.ALPHA[state])
+                    ctypes.windll.user32.SetWindowPos(  # stay on top; no move, no focus
+                        wintypes.HWND(
+                            ctypes.windll.user32.GetAncestor(self.win.winfo_id(), 2)
+                        ),
+                        wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010,
+                    )  # fmt: skip
+                self.root.after(70, self._frame)
+                return
             self.win.attributes("-topmost", True, "-alpha", self.ALPHA[state])
             from PIL import ImageTk
 
@@ -1403,6 +1549,8 @@ class UltronApp:
         self.brain = Brain(self.mouth)
         self.ears = Ears(self)
         self.hud_listening = False
+        self.accent = ""  # the Ultron window's theme colour, from the server
+        self.orb: dict = {}  # the floating orb's settings, from the server
         self.pilot = ""  # Pilot mode's status while it is on ("" = off)
         self.pilot_info = {"step": 0, "since": 0.0, "took": 0.0}
         self.conversing = False
@@ -1459,6 +1607,13 @@ class UltronApp:
                     f"{API}/v1/ultron/events", params={"client": "desktop"}, timeout=5
                 ).json()
                 self.hud_listening = bool(d.get("hud_listening"))
+                self.accent = d.get("accent") or self.accent
+                orb = d.get("orb") or {}
+                # Only a change in the panel counts, so the tray's own switch isn't undone.
+                if orb.get("show") is not None and orb["show"] != self.orb.get("show"):
+                    self.s["widget"] = orb["show"]
+                    save_settings(self.s)
+                self.orb = orb
                 vision = bool(d.get("vision_on"))
                 float_hud(vision and bool(d.get("vision_mini")))
                 self.pilot = (
@@ -1600,7 +1755,15 @@ class UltronApp:
         self.notify(problem or f"Starting Ollama at {url}.")
 
     def toggle_widget(self) -> None:
-        self.s["widget"] = not self.s.get("widget", True)
+        self.s["widget"] = shown = not self.s.get("widget", True)
+
+        def tell() -> None:  # so the panel's switch shows the same
+            try:
+                httpx.post(f"{API}/v1/ultron/orb", json={"show": shown}, timeout=5)
+            except httpx.HTTPError:
+                pass
+
+        threading.Thread(target=tell, daemon=True).start()
         save_settings(self.s)
 
     def quit(self, icon, _item) -> None:

@@ -512,6 +512,23 @@ export function UltronPage() {
       .then((d) => setAdhd(d ? !!d.adhd : null))
       .catch(() => setAdhd(null));
   }, [showSettings]);
+  // The floating orb on the desktop. null: no PC to ask.
+  const [desk, setDesk] = useState<{ show: boolean | null; label: boolean; label_size: number } | null>(null);
+  useEffect(() => {
+    if (!showSettings || onPhone()) return;
+    fetch(hub() + '/v1/ultron/orb', { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then(setDesk)
+      .catch(() => setDesk(null));
+  }, [showSettings]);
+  const changeDesk = (change: { show?: boolean; label?: boolean; label_size?: number }) => {
+    setDesk((d) => d && { ...d, ...change });
+    fetch(hub() + '/v1/ultron/orb', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(change),
+    }).catch(() => undefined);
+  };
   const toggleAdhd = (on: boolean) => {
     setAdhd(on);
     fetch(hub() + '/v1/ultron/accessibility', {
@@ -701,6 +718,12 @@ export function UltronPage() {
     if (onPhone()) return; // the phone's look is its own
     fetch(`${hub()}/v1/ultron/sentinel?on=${v === 'humanoid'}`, { method: 'POST', headers: authHeaders() }).catch(() => undefined);
   };
+
+  // The desktop app's floating orb takes the theme colour too. The phone's colour is its own.
+  useEffect(() => {
+    if (onPhone()) return;
+    fetch(`${hub()}/v1/ultron/accent?color=${encodeURIComponent(ACCENTS[settings.accent].c)}`, { method: 'POST', headers: authHeaders() }).catch(() => undefined);
+  }, [settings.accent]);
 
   // The humanoid follows this window's voice, or the desktop app's wake-word voice when this window is idle.
   // It runs from the other local host name, so the browser gives it its own process: its heavy start-up
@@ -2538,6 +2561,25 @@ export function UltronPage() {
                 ))}
               </div>
             </fieldset>
+
+            {desk && (
+              <fieldset>
+                <legend>Floating orb</legend>
+                <label className="jv-check">
+                  <input type="checkbox" checked={desk.show !== false} onChange={(e) => changeDesk({ show: e.target.checked })} />
+                  Show the orb on the desktop
+                </label>
+                <label className="jv-check">
+                  <input type="checkbox" checked={desk.label} disabled={desk.show === false} onChange={(e) => changeDesk({ label: e.target.checked })} />
+                  Show the name “ULTRON” under it
+                </label>
+                <label>
+                  <span>Name size: {desk.label_size}%</span>
+                  <input type="range" min={50} max={200} step={10} value={desk.label_size} disabled={desk.show === false || !desk.label}
+                    onChange={(e) => changeDesk({ label_size: Number(e.target.value) })} />
+                </label>
+              </fieldset>
+            )}
 
             <label>
               <span>Look</span>
