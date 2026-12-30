@@ -19,6 +19,7 @@ import functools
 import hashlib
 import logging
 import math
+import os
 import re
 import sys
 import threading
@@ -380,6 +381,62 @@ def _glide(x: int, y: int) -> None:
         time.sleep(ms / 1000 / steps)
 
 
+def _travel(x: int, y: int) -> None:
+    """Move the real pointer to (x, y) where the user can follow it: 150-400 ms."""
+    pt = (ctypes.c_long * 2)()
+    _user32.GetCursorPos(pt)
+    x0, y0 = pt[0], pt[1]
+    far = math.dist((x0, y0), (x, y))
+    if far < 4:
+        return
+    steps = 24
+    for i in range(1, steps + 1):
+        t = i / steps
+        t = t * t * (3 - 2 * t)  # slow start and stop, like a hand
+        _user32.SetCursorPos(int(x0 + (x - x0) * t), int(y0 + (y - y0) * t))
+        time.sleep((0.15 + min(0.25, far / 3000)) / steps)
+
+
+_CALC_KEYS = {
+    **dict(
+        zip(
+            "0123456789",
+            "Zero One Two Three Four Five Six Seven Eight Nine".split(),
+            strict=True,
+        )
+    ),
+    "+": "Plus",
+    "-": "Minus",
+    "*": "Multiply by",
+    "/": "Divide by",
+    ".": "Decimal separator",
+}
+
+
+def calculator_clicks(expression: str) -> str | None:
+    """Press a sum on Calculator's own buttons with the real mouse. Returns what its
+    display then says, or None if that couldn't be done (another language or mode, or the
+    window lost the front)."""
+    import uiautomation as auto
+
+    with auto.UIAutomationInitializerInThread():
+        win = _window("Calculator")
+        if win is None or not focus(win.NativeWindowHandle):
+            return None
+        spots = {e.name: e for e in _snapshot(win, fresh=True)}
+        names = [_CALC_KEYS.get(ch, "") for ch in expression] + ["Equals"]
+        if any(n not in spots for n in names):
+            return None
+        press("esc")  # clears the last sum
+        for n in names:
+            if HALT() or _user32.GetForegroundWindow() != win.NativeWindowHandle:
+                return None  # never click on whatever is there now
+            click_at(spots[n].x, spots[n].y)
+        time.sleep(0.3)
+        shown = win.TextControl(AutomationId="CalculatorResults")
+        return shown.Name if shown.Exists(1) else None
+
+
 def click_at(x: int, y: int, *, double: bool = False, right: bool = False) -> None:
     """Move the real mouse to screen point (x, y) and click."""
     down, up = (0x0008, 0x0010) if right else (0x0002, 0x0004)
@@ -388,6 +445,8 @@ def click_at(x: int, y: int, *, double: bool = False, right: bool = False) -> No
         if HALT():  # Esc while the pointer was flying there
             return
         CURSOR.update(x=x, y=y, state="click", click_t=time.time())
+    elif os.environ.get("ULTRON_SMOOTH_MOUSE", "1") != "0":
+        _travel(int(x), int(y))  # seen moving outside Pilot too, not jumping
     _user32.SetCursorPos(int(x), int(y))
     time.sleep(0.05)
     for _ in range(2 if double else 1):

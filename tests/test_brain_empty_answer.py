@@ -35,7 +35,7 @@ def direct_nvidia(monkeypatch):
         b, "_local", lambda messages: {"role": "assistant", "content": "local"}
     )
 
-    def fake_local_stream(messages):
+    def fake_local_stream(messages, own_browser=None):
         yield "local"
         return {"role": "assistant", "content": "local"}
 
@@ -119,7 +119,7 @@ def test_an_empty_answer_with_no_local_model_says_so(direct_nvidia, monkeypatch)
         b.httpx, "stream", lambda method, url, **kwargs: _StreamResponse(empty_chunks)
     )
 
-    def local_down(messages):
+    def local_down(messages, own_browser=None):
         raise b._local_off()  # what the real one raises when Ollama is off
         yield  # a generator, like the real one
 

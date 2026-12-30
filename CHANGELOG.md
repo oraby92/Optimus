@@ -10,6 +10,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+**The local model can act.** Without a cloud key, Ultron now gives the Ollama model its
+tools too (all but `self_dev` and the bug-bounty ones), with the same "say yes first" step.
+Live facts are handed to it with the question, so it stops saying it has no internet.
+`ULTRON_LOCAL_TOOLS=0` turns this off for a slow CPU.
+
+**Honest about apps.** Microsoft Store apps open too, and "opened" is said only once the
+window is there. An app that wasn't found is never reported as open.
+
+**Weather follow-ups.** "Check the weather" asks which city, "in Madrid" completes it, and a
+little-known name means the place in your own country first.
+
+**Sums in Calculator.** Worked out by code, and pressed on Calculator's own buttons.
+
 **Ultron on an iPhone, or any phone's browser.** The PC now serves a web app for the
 phone: talk, type and show it your camera, and the PC answers. In Settings, **Phone**,
 press **Pair my phone** and open the web app's code with the phone's camera. Only the

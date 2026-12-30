@@ -11,6 +11,8 @@ browser to leak data to an attacker's URL.
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import re
 import shlex
@@ -19,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import webbrowser
 from collections.abc import Iterator
@@ -29,6 +32,8 @@ from urllib.parse import quote_plus, urlparse
 import psutil
 
 from ultron.core.utils import open_path
+
+logger = logging.getLogger(__name__)
 
 _MAC = sys.platform == "darwin"
 _LINUX = sys.platform.startswith("linux")
@@ -44,6 +49,107 @@ def _running(app: str) -> int | None:
     except Exception:  # not on Windows
         return None
     return app_window(app)
+
+
+_BROWSERS = {"chrome", "msedge", "firefox", "brave", "opera", "vivaldi"}
+
+
+def _own_window(key: str) -> int | None:
+    """The app's own window. A browser tab titled "Spotify" is not the Spotify app."""
+    hwnd = _running(key)
+    if not hwnd or sys.platform != "win32":
+        return hwnd
+    import ctypes
+
+    pid = ctypes.c_ulong()
+    ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    try:
+        exe = psutil.Process(pid.value).name().lower().removesuffix(".exe")
+    except psutil.Error:
+        return hwnd
+    named = {"edge": "msedge", "google chrome": "chrome", "microsoft edge": "msedge"}
+    if exe in _BROWSERS and named.get(key, key) != exe:
+        return None
+    return hwnd
+
+
+_START_APPS: dict[str, Any] = {"at": None, "apps": {}, "reading": None}
+_START_LOCK = threading.Lock()
+
+
+def _read_start_apps() -> None:
+    try:
+        out = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+                "ConvertTo-Json @(Get-StartApps)",
+            ],
+            capture_output=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout
+        rows = json.loads(out.decode("utf-8", "replace") or "[]")
+        _START_APPS["apps"] = {r["Name"].lower(): (r["Name"], r["AppID"]) for r in rows}
+        _START_APPS["at"] = time.monotonic()
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        logger.warning("Couldn't read the Start menu's apps", exc_info=True)
+
+
+def _start_apps(*, wait: bool = True) -> dict[str, tuple[str, str]]:
+    """Everything in the Start menu, Microsoft Store apps too (they have no shortcut
+    file): lower-case name -> (name, AppID).
+
+    PowerShell takes seconds to list them, so a thread reads them, at most every 10
+    minutes, and an older list serves meanwhile. Only the very first list is worth
+    waiting for, and only with *wait*."""
+    if sys.platform != "win32":
+        return {}
+    with _START_LOCK:
+        at, reading = _START_APPS["at"], _START_APPS["reading"]
+        if (at is None or time.monotonic() - at > 600) and not (
+            reading and reading.is_alive()
+        ):
+            reading = _START_APPS["reading"] = threading.Thread(
+                target=_read_start_apps, name="ultron-start-apps", daemon=True
+            )
+            reading.start()
+    if wait and at is None:
+        reading.join(20)
+    return _START_APPS["apps"]
+
+
+def _wait_window(key: str, seconds: float) -> bool:
+    end = time.time() + seconds
+    while time.time() < end:
+        if _own_window(key):
+            return True
+        time.sleep(0.4)
+    return False
+
+
+def _open_start_app(key: str) -> str | None:
+    """Open an app from the Start menu by its exact AppID, and say so only once its
+    window is there. None if there is no such app."""
+    apps = _start_apps()
+    whole = re.compile(rf"\b{re.escape(key)}\b")
+    hit = apps.get(key) or next(
+        (
+            v
+            for n, v in sorted(apps.items(), key=lambda a: len(a[0]))
+            if whole.search(n)
+        ),
+        None,
+    )
+    if hit is None:
+        return None
+    name, app_id = hit
+    subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"])
+    if _wait_window(key, 10):
+        return f"Opened {name}."
+    return f"I started {name}, but I can't see its window yet."
 
 
 def _switch_to_tab(site: str) -> bool:
@@ -462,7 +568,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         ).strip()
         # Already open? Bring it forward rather than start one more copy each time.
         if not re.search(r"\bnew\b|\banother\b", said, re.I) and (
-            hwnd := _running(key)
+            hwnd := _own_window(key)
         ):
             from ultron.server.desktop_control import focus
 
@@ -496,6 +602,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         if hit:
             open_path(str(hit))  # noqa: S606 -- a Start Menu shortcut / installed app
             return f"Opened {hit.stem}."
+        if key and (opened := _open_start_app(key)):
+            return opened
         return f"I couldn't find an app called {target} on this PC."
 
     if name == "open_website":

@@ -483,11 +483,12 @@ def create_app(
     app.include_router(research_router)
     app.include_router(analytics_router)
     from ultron import ultron_voice
-    from ultron.server import app_tracker, assistant_tools
+    from ultron.server import app_tracker, assistant_tools, pc_control
     from ultron.server.ultron_brain import ultron_router
 
     app.include_router(ultron_router)
     ultron_voice.warm()  # first spoken reply otherwise waits on scipy's import
+    pc_control._start_apps(wait=False)  # listing the Start menu takes seconds
     app_tracker.start()  # Windows app-usage sampler (app names only, local DB)
     assistant_tools.start()  # reminders + daily morning brief
     include_all_routes(app)
