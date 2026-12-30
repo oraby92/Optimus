@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import difflib
 import json
 import logging
 import os
@@ -74,8 +75,51 @@ _DEFAULTS = {
     "pause_s": 1.1,
 }
 _HALLUCINATION = re.compile(
-    r"^\W*(thank you|thanks for watching|you|bye|\.+|okay)\W*$", re.I
+    r"^\W*(thank you|thanks for watching|thank you for watching|"
+    r"(all right,?\s*)?(we'?ll )?see you (next time|in the next video)|"
+    r"subscribe|subtitles by.*|you|bye|\.+|okay)\W*$",
+    re.I,
 )
+_WAKE_TARGETS = ("ultron", "altron", "oltron")
+_WAKE_WORD_RE = re.compile(r"[a-zA-Z]+")
+
+
+def is_wake_word(text: str, threshold: float = 0.78) -> bool:
+    """Return True if *text* contains the wake word, allowing minor STT typos."""
+    if not text:
+        return False
+    if _WAKE_ANY.search(text):
+        return True
+    words = [w.lower() for w in _WAKE_WORD_RE.findall(text)]
+    cands = [w for w in words if 4 <= len(w) <= 10]
+    for i in range(len(words) - 1):
+        joined = words[i] + words[i + 1]
+        if 4 <= len(joined) <= 10:
+            cands.append(joined)
+    return any(
+        difflib.SequenceMatcher(None, c, t).ratio() >= threshold
+        for c in cands
+        for t in _WAKE_TARGETS
+    )
+
+
+def normalize_stt_text(text: str, fixes: dict[str, str] | None = None) -> str:
+    """Clean whitespace and apply optional user-configured STT word replacements."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned or not fixes:
+        return cleaned
+    for wrong, right in fixes.items():
+        if not wrong or not right:
+            continue
+        cleaned = re.sub(
+            r"\b" + re.escape(wrong.strip()) + r"\b",
+            right.strip(),
+            cleaned,
+            flags=re.I,
+        )
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 _STOP = re.compile(
     r"^\W*(stop|wait|enough|quiet|shut up|cancel|ruko|bas|chup)\b\W*$", re.I
 )
@@ -767,6 +811,7 @@ class Ears:
             audio,
             language="en",
             beam_size=1,
+            vad_filter=True,
             hotwords="Ultron",
             without_timestamps=True,
         )
@@ -860,7 +905,7 @@ class Ears:
                 frames = [*pre, *frames]
                 pre.clear()
                 heard = self.burst_text(wake, audio)
-                if _WAKE_ANY.search(heard) and voice_id.is_owner(audio):
+                if is_wake_word(heard) and voice_id.is_owner(audio):
                     mouth.stop()
                     self.app.set_state("hearing")
                     self._hear(stream, stt, frames, noise, wake_word=True)
@@ -916,6 +961,8 @@ class Ears:
         )
         text = " ".join(seg.text for seg in segs).strip()
         text = _WAKE_PREFIX.sub("", text).strip()
+        fixes = s.get("stt_fixes") if isinstance(s.get("stt_fixes"), dict) else None
+        text = normalize_stt_text(text, fixes)
         log.info("Heard: %s", text[:200])
         if not text or _HALLUCINATION.match(text):
             if wake_word:
