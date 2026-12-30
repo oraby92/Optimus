@@ -142,7 +142,9 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
         val r = recognizer ?: SpeechRecognizer.createSpeechRecognizer(activity).also { recognizer = it }
         r.setRecognitionListener(object : RecognitionListener {
             override fun onResults(results: Bundle) {
-                answer(invoke, results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: "")
+                val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                val confidence = results.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)?.firstOrNull()
+                answer(invoke, if (RecognitionRules.accept(text, confidence)) text else "")
             }
             override fun onError(error: Int) {
                 // A dropped recognizer may send more errors after its first: those are not about the new one.
