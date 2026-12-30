@@ -25,6 +25,7 @@ import { PhoneSettings, pageBefore, WhatsNew, type SettingsPage } from '../compo
 import { UpdateSheet, useUpdate } from '../components/PhoneUpdate';
 import { LinkQr, PhoneScan } from '../components/PhoneLink';
 import { PhoneSetup, type SetupStep } from '../components/PhoneSetup';
+import { onCalled, wakeBusy } from '../lib/wake';
 import { Tip } from '../components/Tip';
 import { answer, cloudNames, errorText, forgetPcKeys, gemmaState, openKeyPage, pcKeys, routes as phoneRoutes, warmGemma, why } from '../lib/brain';
 import { hydrateVault } from '../lib/vault';
@@ -641,6 +642,7 @@ export function UltronPage() {
   const ctxRef = useRef<AudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const phoneEarsRef = useRef(false); // Android: mic on (the phone's own recognizer)
+  const silencesRef = useRef(-1); // Android, called by "Hey Ultron": silences in a row. -1: you tapped
   const resumeRef = useRef<() => void>(() => {});
   const stopMicRef = useRef<() => void>(() => {});
   const micAnalyserRef = useRef<AnalyserNode | null>(null);
@@ -659,6 +661,7 @@ export function UltronPage() {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const recogRef = useRef<any>(null);
   const heardRef = useRef<(said: string) => void>(() => {});
+  const teachingRef = useRef(-1); // the run in which you show Ultron a task, in other apps
   const awakeRef = useRef(0); // follow-ups skip the wake word until this time
   const spokenRef = useRef(''); // reply currently being spoken (echo filter)
   const spokeAtRef = useRef(0); // when Ultron last finished speaking
@@ -973,7 +976,12 @@ export function UltronPage() {
       void listenOnce(settingsRef.current.lang).then(
         (said) => {
           if (!phoneEarsRef.current || phaseRef.current !== 'listening') return;
-          if (!said) return resumeRef.current();
+          if (!said) {
+            // Called by name: nobody is there to tap the microphone off again, so two silences do.
+            if (silencesRef.current >= 0 && ++silencesRef.current > 1) phoneEarsRef.current = false;
+            return resumeRef.current();
+          }
+          if (silencesRef.current > 0) silencesRef.current = 0;
           // The phone's recognizer gives no audio to check: refused while a yes is pending (#81).
           void checkNoAudio().then((v) => {
             if (v.owner) return heardRef.current(said);
@@ -1112,6 +1120,7 @@ export function UltronPage() {
       if (newLook) setLook(newLook);
       const routine = onNativePhone() && !task && !newLook && !noticed ? await routineCommand(text, () => runId === runIdRef.current) : null;
       const command = onNativePhone() && !task && !newLook && !noticed && !routine ? parseCommand(text, isSynced()) : null;
+      if (task?.do === 'learn') teachingRef.current = runId;
       const did =
         noticed ||
         (task && (await runTask(task, known, abort.signal))) ||
@@ -1125,6 +1134,10 @@ export function UltronPage() {
         go('speaking');
         await playBrowser(did, runId);
         if (runId !== runIdRef.current) return;
+        if (teachingRef.current === runId) {
+          teachingRef.current = -1;
+          if (document.hidden) phoneEarsRef.current = false; // locked meanwhile
+        }
         abortRef.current = null;
         return resume();
       }
@@ -1633,11 +1646,47 @@ export function UltronPage() {
       resume();
     } else if (onNativePhone()) {
       phoneEarsRef.current = !phoneEarsRef.current;
+      silencesRef.current = -1;
       if (!phoneEarsRef.current) stopNative();
       resume();
     } else if (streamRef.current) stopMic();
     else void startMic();
   }, [interrupt, resume, startMic, stopMic]);
+
+  // Android: someone said "Hey Ultron" (WakeService.kt), maybe with Ultron closed until now.
+  const calledRef = useRef(() => {});
+  calledRef.current = () => {
+    // In the middle of setting it up. WakeService thinks Ultron didn't open unless it hears from it.
+    if (scan || setup) return void wakeBusy(true).then(() => wakeBusy(false));
+    if (updates.open) updates.close();
+    setShowSettings(false);
+    setSheet(null);
+    setPilotCard(null);
+    if (phaseRef.current === 'listening') return;
+    if (phaseRef.current === 'idle') stopNative();
+    else interrupt(); // not while idle: relink() would take it for a question, and skip what the PC has
+    phoneEarsRef.current = true;
+    silencesRef.current = 0;
+    awakeRef.current = Date.now() + FOLLOW_UP_MS; // the name was just said: no wake word needed again
+    setAwakeUntil(awakeRef.current);
+    resume();
+  };
+  // "Hey Ultron" lets Android's recognizer work in the background too: end that when you leave.
+  // Not on visibilitychange: Android's microphone question hides the page as well.
+  const leftRef = useRef(() => {});
+  leftRef.current = () => {
+    if (!phoneEarsRef.current || flyingRef.current || teachingRef.current === runIdRef.current) return;
+    phoneEarsRef.current = false;
+    if (phaseRef.current !== 'listening') return; // an answer may finish
+    stopNative();
+    go('idle');
+  };
+  useEffect(() => {
+    if (onNativePhone()) onCalled(() => calledRef.current(), () => leftRef.current());
+  }, []);
+  useEffect(() => {
+    if (onNativePhone()) void wakeBusy(phase !== 'idle');
+  }, [phase]);
 
   const ask = (t: string) => {
     interrupt();
@@ -1649,6 +1698,7 @@ export function UltronPage() {
   const showChat = (change: () => Chats) => {
     const busy = phaseRef.current === 'thinking' || phaseRef.current === 'speaking';
     interrupt();
+    silencesRef.current = -1; // someone is touching the screen
     dropReply(); // a yes belongs to the chat that asked
     if (keepChats(change)) {
       const show = (lines: ChatLine[]) => {
