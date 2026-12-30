@@ -67,6 +67,7 @@ _DEFAULTS = {
     "listening": True,
     "ollama_autostart": False,
     "private_voice": False,
+    "island": False,  # experimental
     "mic": "",
     "voice": "",  # "" = Ultron voice
     "wake_threshold": 0.5,
@@ -1177,6 +1178,7 @@ class Widget:
     def __init__(self, app: UltronApp):
         import tkinter as tk
 
+        self.island = None
         self.app = app
         self.root = tk.Tk()
         self.root.withdraw()
@@ -1308,6 +1310,21 @@ class Widget:
         self.pill_img = ImageTk.PhotoImage(img)  # kept: Tk drops unreferenced images
         self.pill_label.configure(image=self.pill_img)
 
+    def _island_frame(self, state: str) -> None:
+        """The island is off unless switched on; Pilot's pill keeps the top to itself."""
+        show = self.app.s.get("island", False) and not self.app.pilot
+        if self.island is None and not show:
+            return
+        try:
+            if self.island is None:
+                from ultron.island import Overlay
+
+                self.island = Overlay()
+            self.island.tick(state, None, show, False)
+        except Exception:
+            log.exception("Island failed; off until restart")
+            self.app.s["island"] = False
+
     def _down(self, e):
         self.press = [e.x_root, e.y_root, self.win.winfo_x(), self.win.winfo_y(), False]
 
@@ -1333,6 +1350,7 @@ class Widget:
         if IS_WIN:
             self._pill_frame()
         state = self.app.state or "starting"
+        self._island_frame(state)
         visible = self.app.s.get("widget", True)
         if visible != self.shown:
             (self.win.deiconify if visible else self.win.withdraw)()
@@ -1540,6 +1558,11 @@ class UltronApp:
                 "Floating widget",
                 lambda *_: self.toggle_widget(),
                 checked=lambda _i: self.s.get("widget", True),
+            ),
+            Item(
+                "Dynamic island (experimental)",
+                self._toggle("island"),
+                checked=lambda _i: self.s.get("island", False),
             ),
             Item(
                 'Listening ("Ultron")',
