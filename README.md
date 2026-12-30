@@ -89,6 +89,8 @@ You can use either one alone. If you have both, [link them](#pc-and-phone-togeth
 - **Hands-free.** The "Ultron" wake word and speech-to-text run offline. Answers come back in a deep, metallic voice.
 - **Voice ID.** It learns your voice on your PC and ignores the ones it doesn't recognise, like the TV or a friend shouting "Ultron".
 - **Pilot.** It drives Windows apps and websites with its own red cursor, and reuses the windows and tabs you already have open. Press **Esc twice** or move the mouse to stop it.
+- **Whole jobs in one app.** "Work out 236 times 7 in Calculator" or "play Moana 2 on Disney+": it reads the names on the screen, acts, and looks again until the screen shows it is done. It refuses buttons whose names match a word list (buying, deleting, sending, signing in), and waits while you use the mouse. Press **Esc twice** to stop it. Disney+ and Prime Video must be installed as apps from your browser and signed in.
+- **Watch me and learn.** Say "watch me", do a job once by hand and say "done". From then on Ultron repeats it when you name it, also with another text in it. It leaves out password boxes and boxes labelled as codes, cards or ID numbers. What you typed elsewhere is kept on your PC, and goes to your AI provider when a job needs it.
 - **Instant commands.** Time, volume, media, brightness, lock and opening apps take about 0.1 s, with no AI call.
 - **Your day.** Reminders, a morning brief, Google Calendar, and Gmail that reads and drafts but never sends.
 - **Vision mode.** Show your webcam a meal or a product and ask about it. Hold up an open palm to make Ultron stop talking.

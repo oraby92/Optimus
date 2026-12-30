@@ -38,6 +38,8 @@ describe('shouldBargeIn', () => {
     for (const phase of ['thinking', 'speaking']) {
       expect(shouldBargeIn(phase, 'stop', NOW, true)).toBe(true);
       expect(shouldBargeIn(phase, 'Ultron wait.', NOW, true)).toBe(true);
+      for (const said of ['hey ultron stop', 'okay stop', 'tamam dur', 'yeter'])
+        expect(shouldBargeIn(phase, said, NOW, true)).toBe(true);
     }
   });
   it('does not react to other speech while thinking', () => {
