@@ -22,6 +22,9 @@ pause. The first words are spoken sooner.
 
 **Fixed:** short questions ("what time is it?") were ignored with the local ears.
 
+**App icon.** The orb alone on a see-through background, without the black tile
+(`scripts/make_app_icon.py`).
+
 **Fixed:** on phones with an older Android System WebView (before 116), every AI key failed
 with "AbortSignal.any is not a function".
 
