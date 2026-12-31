@@ -174,6 +174,24 @@ def test_diagnostics_endpoint_reports_local_and_cloud_config(
     assert "sk-test-1234567890" not in r.text
 
 
+def test_diagnostics_reports_anthropic_key_without_exposing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ULTRON_PROVIDER", "claude")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+
+    app = FastAPI()
+    app.include_router(b.ultron_router)
+    client = TestClient(app)
+    r = client.get("/v1/ultron/diagnostics")
+
+    assert r.status_code == 200
+    data = r.json()
+    assert data["cloud_url"] == "https://api.anthropic.com/v1/messages"
+    assert data["cloud_auth_set"] is True
+    assert "test-anthropic-key" not in r.text
+
+
 def test_reply_stream_error_frame_carries_detail(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

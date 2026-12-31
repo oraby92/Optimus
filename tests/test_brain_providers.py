@@ -1,5 +1,7 @@
 """ULTRON_PROVIDER sends the voice brain straight to a provider instead of OmniRoute."""
 
+import json
+
 from ultron.server import ultron_brain as b
 
 
@@ -17,8 +19,16 @@ def test_each_provider_gets_its_url_key_and_model(monkeypatch):
         monkeypatch.setenv("ULTRON_PROVIDER", name.upper())
         monkeypatch.setenv(key_name, "test-key")
         url, headers, model = b._endpoint(b.CLOUD_MODEL)
-        assert url == f"{base}/chat/completions"
-        assert headers == {"Authorization": "Bearer test-key"}
+        if name == "claude":
+            assert url == f"{base}/messages"
+            assert headers == {
+                "x-api-key": "test-key",
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            }
+        else:
+            assert url == f"{base}/chat/completions"
+            assert headers == {"Authorization": "Bearer test-key"}
         assert model == default
         assert b._endpoint("my-model")[2] == "my-model"  # ULTRON_BRAIN_MODEL wins
 
@@ -168,3 +178,173 @@ def test_chat_stream_omits_temperature_for_openai(monkeypatch):
     list(b._chat_stream([{"role": "user", "content": "hi"}], own_browser=False))
     assert "temperature" not in seen["body"]
     assert "reasoning_effort" not in seen["body"]
+
+
+def test_claude_chat_uses_messages_api_and_converts_tool_calls(monkeypatch):
+    _direct_env(monkeypatch, "claude", "ANTHROPIC_API_KEY")
+    seen = {}
+
+    def fake_post(url, json, headers, timeout):
+        seen.update(url=url, body=json, headers=headers)
+        return _Resp(
+            {
+                "model": "claude-haiku-5-5",
+                "content": [
+                    {"type": "text", "text": "Let me check."},
+                    {
+                        "type": "tool_use",
+                        "id": "tool-1",
+                        "name": "lookup",
+                        "input": {"query": "weather"},
+                    },
+                ],
+            }
+        )
+
+    monkeypatch.setattr(
+        b,
+        "_tools",
+        lambda *args: [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": "Look up information",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                    },
+                },
+            }
+        ],
+    )
+    monkeypatch.setattr(b.httpx, "post", fake_post)
+    messages = [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "Find the weather."},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "previous-tool",
+                    "function": {
+                        "name": "lookup",
+                        "arguments": '{"query":"yesterday"}',
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "previous-tool", "content": "Sunny."},
+    ]
+
+    result = b._chat(messages, tools=True)
+
+    assert seen["url"] == "https://api.anthropic.com/v1/messages"
+    assert seen["headers"]["x-api-key"] == "test-key"
+    assert "Authorization" not in seen["headers"]
+    assert seen["body"]["system"] == "Be concise."
+    assert seen["body"]["messages"] == [
+        {"role": "user", "content": "Find the weather."},
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "previous-tool",
+                    "name": "lookup",
+                    "input": {"query": "yesterday"},
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "previous-tool",
+                    "content": "Sunny.",
+                }
+            ],
+        },
+    ]
+    assert seen["body"]["tools"] == [
+        {
+            "name": "lookup",
+            "description": "Look up information",
+            "input_schema": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+            },
+        }
+    ]
+    assert result["content"] == "Let me check."
+    assert result["tool_calls"][0]["function"]["arguments"] == '{"query": "weather"}'
+
+
+def test_claude_stream_parses_text_and_tool_input_events(monkeypatch):
+    _direct_env(monkeypatch, "claude", "ANTHROPIC_API_KEY")
+    seen = {}
+
+    class AnthropicStream(_StreamResp):
+        def iter_lines(self):
+            events = [
+                {
+                    "type": "message_start",
+                    "message": {"model": "claude-haiku-5-5"},
+                },
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": "Hello"},
+                },
+                {
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "tool-1",
+                        "name": "lookup",
+                        "input": {},
+                    },
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": '{"query":"now"}',
+                    },
+                },
+                {"type": "message_stop"},
+            ]
+            for event in events:
+                yield "data: " + json.dumps(event)
+
+    def fake_stream(method, url, **kwargs):
+        seen.update(
+            method=method, url=url, body=kwargs["json"], headers=kwargs["headers"]
+        )
+        return AnthropicStream()
+
+    monkeypatch.setattr(b.httpx, "stream", fake_stream)
+    gen = b._chat_stream([{"role": "user", "content": "Say hello."}], own_browser=False)
+    chunks = []
+    try:
+        while True:
+            chunks.append(next(gen))
+    except StopIteration as stop:
+        result = stop.value
+
+    assert seen["method"] == "POST"
+    assert seen["url"] == "https://api.anthropic.com/v1/messages"
+    assert seen["body"]["stream"] is True
+    assert seen["body"]["messages"] == [{"role": "user", "content": "Say hello."}]
+    assert chunks == ["Hello"]
+    assert result["content"] == "Hello"
+    assert result["tool_calls"][0]["function"]["name"] == "lookup"
+    assert result["tool_calls"][0]["function"]["arguments"] == '{"query":"now"}'

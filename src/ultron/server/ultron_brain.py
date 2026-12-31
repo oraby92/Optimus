@@ -61,7 +61,7 @@ BRAIN_MODEL = os.environ.get("ULTRON_BRAIN_MODEL", CLOUD_MODEL)
 # Any OpenAI-compatible provider instead of OmniRoute: ULTRON_PROVIDER=gemini and its
 # key in ~/.openjarvis/cloud-keys.env (ULTRON_BRAIN_MODEL picks another model).
 # ponytail: one provider at a time; failover across providers is OmniRoute's job (#50).
-PROVIDERS = {  # name: (OpenAI-compatible base URL, key name, default model)
+PROVIDERS = {  # name: (provider base URL, key name, default model)
     # Defaults checked 2026-12-16; models come and go, so ULTRON_BRAIN_MODEL overrides.
     "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-6-luna"),
     "gemini": (
@@ -173,7 +173,122 @@ def _endpoint(model: str) -> tuple[str, dict[str, str], str]:
         model = default
     elif name == "nvidia" and model.startswith("nvidia/") and model.count("/") >= 2:
         model = model.removeprefix("nvidia/")
+    if name == "claude":
+        return (
+            f"{base}/messages",
+            {
+                "x-api-key": key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            model,
+        )
     return f"{base}/chat/completions", {"Authorization": f"Bearer {key}"}, model
+
+
+def _is_anthropic_provider() -> bool:
+    return os.environ.get("ULTRON_PROVIDER", "").strip().lower() == "claude"
+
+
+def _anthropic_messages(
+    messages: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Convert the brain's OpenAI-shaped conversation to Anthropic Messages."""
+    system: list[str] = []
+    converted: list[dict[str, Any]] = []
+    for message in messages:
+        role = message.get("role")
+        if role == "system":
+            if text := message.get("content"):
+                system.append(str(text))
+            continue
+        if role == "tool":
+            content: Any = [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": message.get("tool_call_id", ""),
+                    "content": message.get("content") or "",
+                }
+            ]
+            role = "user"
+        elif role == "assistant":
+            content = []
+            if text := message.get("content"):
+                content.append({"type": "text", "text": str(text)})
+            for call in message.get("tool_calls") or []:
+                arguments = call.get("function", {}).get("arguments") or "{}"
+                if isinstance(arguments, str):
+                    arguments = json.loads(arguments)
+                if not isinstance(arguments, dict):
+                    raise ValueError("Anthropic tool input must be a JSON object")
+                content.append(
+                    {
+                        "type": "tool_use",
+                        "id": call.get("id", ""),
+                        "name": call.get("function", {}).get("name", ""),
+                        "input": arguments,
+                    }
+                )
+            if not content:
+                content = [{"type": "text", "text": ""}]
+        else:
+            content = message.get("content") or ""
+
+        if converted and converted[-1]["role"] == role:
+            previous = converted[-1]["content"]
+            if isinstance(previous, list):
+                previous.extend(
+                    content
+                    if isinstance(content, list)
+                    else [{"type": "text", "text": content}]
+                )
+            elif isinstance(content, list):
+                converted[-1]["content"] = [
+                    {"type": "text", "text": previous},
+                    *content,
+                ]
+            else:
+                converted[-1]["content"] = f"{previous}\n{content}"
+        else:
+            converted.append({"role": role, "content": content})
+    return "\n\n".join(system), converted
+
+
+def _anthropic_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": tool["function"]["name"],
+            "description": tool["function"].get("description", ""),
+            "input_schema": tool["function"].get(
+                "parameters", {"type": "object", "properties": {}}
+            ),
+        }
+        for tool in tools
+    ]
+
+
+def _anthropic_message(data: dict[str, Any]) -> dict[str, Any]:
+    text: list[str] = []
+    calls = []
+    for block in data.get("content") or []:
+        if block.get("type") == "text":
+            text.append(block.get("text", ""))
+        elif block.get("type") == "tool_use":
+            calls.append(
+                {
+                    "id": block.get("id", ""),
+                    "type": "function",
+                    "function": {
+                        "name": block.get("name", ""),
+                        "arguments": json.dumps(block.get("input") or {}),
+                    },
+                }
+            )
+    return {
+        "role": "assistant",
+        "content": "".join(text),
+        "tool_calls": calls or None,
+    }
 
 
 LOCAL_URL = ollama_host()
@@ -1031,6 +1146,17 @@ def _chat(
         body["reasoning_effort"] = "none"
     if tools:
         body["tools"] = _tools()
+    if _is_anthropic_provider():
+        system, anthropic_messages = _anthropic_messages(messages)
+        body = {
+            "model": model,
+            "messages": anthropic_messages,
+            "max_tokens": 700,
+        }
+        if system:
+            body["system"] = system
+        if tools:
+            body["tools"] = _anthropic_tools(_tools())
     try:
         t = time.time()
         timeout = httpx.Timeout(60, connect=_connect_s(url))
@@ -1044,7 +1170,11 @@ def _chat(
             _OMNIROUTE_DOWN_UNTIL = 0.0
         data = r.json()
         _BRAIN.update(model=data.get("model", ""), ms=int((time.time() - t) * 1000))
-        message = data["choices"][0]["message"]
+        message = (
+            _anthropic_message(data)
+            if _is_anthropic_provider()
+            else data["choices"][0]["message"]
+        )
         if not (message.get("content") or "").strip() and not message.get("tool_calls"):
             raise EmptyAnswer(model)
         _say_route("cloud")
@@ -1114,6 +1244,12 @@ def _provider_label() -> str:
     return name
 
 
+def _missing_api_key(headers: dict[str, str]) -> bool:
+    return headers.get("Authorization", "").strip() == "Bearer" or (
+        "x-api-key" in headers and not headers["x-api-key"].strip()
+    )
+
+
 def _why_no_brain(
     exc: Exception, headers: dict[str, str], local: Exception | None = None
 ) -> str:
@@ -1121,7 +1257,7 @@ def _why_no_brain(
     local: how the offline model failed after it, told when OmniRoute isn't there."""
     who = _provider_label()
     status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 0
-    if headers.get("Authorization", "").strip() == "Bearer":
+    if _missing_api_key(headers):
         return (
             f"My AI key is missing for {who}. Add your provider's key to "
             "cloud-keys.env and restart me."
@@ -1167,7 +1303,7 @@ def _no_brain(
     status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 0
     out = _NoBrain(_why_no_brain(exc, headers, local))
     out.setup = (
-        headers.get("Authorization", "").strip() == "Bearer"
+        _missing_api_key(headers)
         or bool(status and key_refused(exc.response))
         or (
             _provider_label() == "OmniRoute"
@@ -1218,6 +1354,17 @@ def _chat_stream(  # -> Generator[str, None, dict]
         # OpenAI's GPT-6 and Claude's new models refuse a temperature
         if "api.openai.com" in url or "api.anthropic.com" in url:
             body.pop("temperature")
+    if _is_anthropic_provider():
+        system, anthropic_messages = _anthropic_messages(messages)
+        body = {
+            "model": model_id,
+            "messages": anthropic_messages,
+            "max_tokens": 2000 if effort else 700,
+            "stream": True,
+            "tools": _anthropic_tools(_tools(own_browser)),
+        }
+        if system:
+            body["system"] = system
     content, calls, t = "", {}, time.time()
     try:
         with httpx.stream(
@@ -1247,6 +1394,51 @@ def _chat_stream(  # -> Generator[str, None, dict]
                 if data == "[DONE]":
                     break
                 chunk = json.loads(data)
+                if _is_anthropic_provider():
+                    event_type = chunk.get("type")
+                    if event_type == "message_start":
+                        response = chunk.get("message") or {}
+                        if not _BRAIN.get("t") or _BRAIN["t"] != t:
+                            _say_route("cloud")
+                            _BRAIN.update(
+                                t=t,
+                                model=response.get("model", ""),
+                                ms=int((time.time() - t) * 1000),
+                            )
+                    elif event_type == "content_block_start":
+                        block = chunk.get("content_block") or {}
+                        if block.get("type") == "tool_use":
+                            index = chunk.get("index", len(calls))
+                            calls[index] = {
+                                "id": block.get("id", ""),
+                                "type": "function",
+                                "function": {
+                                    "name": block.get("name", ""),
+                                    "arguments": (
+                                        json.dumps(block.get("input"))
+                                        if block.get("input")
+                                        else ""
+                                    ),
+                                },
+                            }
+                    elif event_type == "content_block_delta":
+                        index = chunk.get("index")
+                        delta = chunk.get("delta") or {}
+                        if delta.get("type") == "text_delta" and delta.get("text"):
+                            if not _BRAIN.get("t") or _BRAIN["t"] != t:
+                                _say_route("cloud")
+                                _BRAIN.update(
+                                    t=t,
+                                    model="",
+                                    ms=int((time.time() - t) * 1000),
+                                )
+                            content += delta["text"]
+                            yield delta["text"]
+                        elif delta.get("type") == "input_json_delta" and index in calls:
+                            calls[index]["function"]["arguments"] += (
+                                delta.get("partial_json") or ""
+                            )
+                    continue
                 if chunk.get("model") == "keepalive":  # OmniRoute's wait-ping
                     continue
                 if not _BRAIN.get("t") or _BRAIN["t"] != t:  # first chunk
@@ -1278,6 +1470,9 @@ def _chat_stream(  # -> Generator[str, None, dict]
                         slot["function"]["name"] or fn.get("name") or ""
                     )
                     slot["function"]["arguments"] += fn.get("arguments") or ""
+        for call in calls.values():
+            if not call["function"]["arguments"]:
+                call["function"]["arguments"] = "{}"
         if not content.strip() and not calls:
             raise EmptyAnswer(model_id)  # nothing was sent: another model may answer
     except Exception as exc:
@@ -2894,15 +3089,17 @@ def ultron_diagnostics(request: Request) -> dict[str, Any]:
     _check(request)
     url, model = _wiring()
     try:
-        auth = _endpoint(BRAIN_MODEL)[1].get("Authorization", "").strip()
+        headers = _endpoint(BRAIN_MODEL)[1]
+        auth = headers.get("Authorization", "").strip()
+        api_key = headers.get("x-api-key", "").strip()
     except Exception:
-        auth = ""
+        auth = api_key = ""
     return {
         "provider": os.environ.get("ULTRON_PROVIDER", "").strip().lower()
         or "omniroute",
         "cloud_url": url,
         "cloud_model": model,
-        "cloud_auth_set": bool(auth) and auth != "Bearer",
+        "cloud_auth_set": (bool(auth) and auth != "Bearer") or bool(api_key),
         "local_url": LOCAL_URL,
         "local_model": LOCAL_MODEL,
         "vision_model": os.environ.get("ULTRON_VISION_MODEL", "").strip() or None,
