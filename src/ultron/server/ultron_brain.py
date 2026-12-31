@@ -1905,7 +1905,7 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
     ),
     (
         re.compile(r"(un)?mute( the)?( sound| audio| volume)?", re.I),
-        lambda m: ("media_control", {"action": "mute"}),
+        lambda m: ("media_control", {"action": "unmute" if m.group(1) else "mute"}),
     ),
     (
         # The media key also pauses a web video with sound (YouTube, a Facebook reel).

@@ -140,8 +140,9 @@ TOOLS = [
     ),
     _fn(
         "media_control",
-        "Control music/video and volume: play_pause, next, previous, stop, mute, volume_up, "
-        "volume_down, or set_volume with level 0-100. play_pause also pauses or resumes a "
+        "Control music/video and volume: play_pause, next, previous, stop, mute, unmute, "
+        "volume_up, volume_down, get_volume (how loud it is now: always call it when "
+        "asked, never guess), or set_volume with level 0-100. play_pause also pauses or resumes a "
         "video with sound in the user's browser (YouTube, a Facebook reel); a muted one "
         "needs its Unmute clicked first.",
         {"action": _S, "level": _I},
@@ -684,6 +685,28 @@ def _clipboard() -> str:
 # -- dispatcher ------------------------------------------------------------------------
 
 
+_VOLUME = {"get_volume", "set_volume", "volume_up", "volume_down", "mute", "unmute"}
+
+
+def _volume(action: str, wanted: Any) -> str:
+    """Read or set the volume in Windows itself; "" when that can't be done here (another
+    system, no sound device), and the media keys are the way."""
+    try:
+        from ultron.server import volume
+
+        level, muted = volume.get()
+        if action == "set_volume":
+            level, muted = volume.put(int(wanted or 0), False)
+        elif action in ("volume_up", "volume_down"):
+            step = 10 if action == "volume_up" else -10
+            level, muted = volume.put(level + step, False)
+        elif action in ("mute", "unmute"):
+            level, muted = volume.put(muted=action == "mute")
+    except (ImportError, OSError):
+        return ""
+    return f"Volume is {level}% now{', muted' if muted else ''}."
+
+
 def run(name: str, args: dict[str, Any], said: str) -> Any:
     if name == "remember":
         fact = re.sub(r"\s+", " ", str(args.get("fact", ""))).strip()[:300]
@@ -838,6 +861,12 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
     if name == "media_control":
         action = str(args.get("action", "")).lower().replace(" ", "_").replace("-", "_")
+        if action in _VOLUME and (said_now := _volume(action, args.get("level"))):
+            return said_now
+        if action == "get_volume":
+            return "I can't read the volume on this PC. Say so; don't guess."
+        if action == "unmute":  # the key only toggles: it could mute instead
+            return "I can't tell whether the sound is muted here, so I changed nothing."
         if action == "set_volume":
             level = max(0, min(int(args.get("level") or 0), 100))
             _tap(_VK["volume_down"], 50)  # to 0, then up in 2% steps
