@@ -86,10 +86,17 @@ const WAIT = 60_000;
 const YES = /^(?:yes|yeah|yep|sure|ok|okay|send|send it|yes send it|go ahead|हाँ|हां|भेजो|haan|sim|sí)$/;
 const NO = /^(?:no|nope|cancel|stop|don t(?: send(?: it)?)?|do not send(?: it)?|नहीं|नही|nahi|nahin|não)$/;
 /** The reply that waits for your yes. */
-let waiting: { key: string; to: string; text: string; until: number } | null = null;
+type Reply = { key: string; to: string; text: string; until: number };
+let waiting: Reply | null = null;
 export const replyWaits = (): boolean => !!waiting;
 /** "Stop" and "cancel" silence Ultron before anything else hears them: they are a no as well. */
 export const dropReply = (): void => void (waiting = null);
+/** For everything you say: it answers the reply that waits, or that one is gone. */
+export const takeReply = (): Reply | null => {
+  const r = waiting;
+  waiting = null;
+  return r;
+};
 
 async function notices(): Promise<Notice[] | string> {
   for (let i = 0; ; i++) {
@@ -107,11 +114,13 @@ async function notices(): Promise<Notice[] | string> {
 }
 
 /** Your yes or no to a reply, or null when none waits. Anything else you say drops it. */
-async function decide(said: string): Promise<string | null> {
-  const r = waiting;
-  waiting = null;
+async function decide(said: string, r: Reply | null): Promise<string | null> {
   if (!r) return null;
   const word = plain(said.replace(START, '').replace(END, ''));
+  if (/^(?:ultron)?$/.test(word) && Date.now() < r.until) { // only "Ultron!"
+    waiting = r;
+    return `To ${r.to}: “${r.text}” Shall I send it?`;
+  }
   if (NO.test(word)) return 'Not sent.';
   if (!YES.test(word)) return null;
   if (Date.now() > r.until) return 'That was a while ago, so I didn’t send it. Tell me the reply again.';
@@ -122,12 +131,13 @@ async function decide(said: string): Promise<string | null> {
 }
 
 /** Does it: what Ultron says, or null when it was about something else. */
-export async function noticeCommand(said: string, linked = false): Promise<string | null> {
-  const decided = await decide(said);
+export async function noticeCommand(said: string, linked = false, still = () => true, reply = takeReply()): Promise<string | null> {
+  const decided = await decide(said, reply);
   if (decided) return decided;
   const ask = noticeAsk(said, linked);
   if (!ask) return null;
   const got = await notices().catch(() => null);
+  if (!still()) return null; // you went on meanwhile: nobody would hear the question
   if (!got || typeof got === 'string') return got;
   if (ask.do === 'read') return readOut(got, ask);
   const from = got.filter((n) => n.canReply && !n.code && !n.hidden && isOf(n, ask.to));

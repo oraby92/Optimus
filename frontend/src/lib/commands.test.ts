@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: async (_: string, c: { text?: string }) => (c.text === 'door' ? {} : { said: 'Opening Clock.' }) }));
 
-import { nextClock, parseCommand, runCommand } from './commands';
+import { forRules, nextClock, parseCommand, runCommand } from './commands';
 
 const NOW = new Date(2026, 2, 1, 15, 0); // 1 March 2026, 3 pm
 const said = (s: string, linked = false) => parseCommand(s, linked, NOW);
@@ -94,4 +94,9 @@ it('reads a dot between the hour and the minutes as a colon', () => {
   expect(parseCommand('set an alarm for 5.30 pm', false, NOW)).toEqual({ action: 'alarm', hour: 17, minute: 30, text: '' });
   expect(parseCommand('remind me at 5.30 pm to stretch', false, NOW)).toEqual({ action: 'remindat', hour: 17, minute: 30, text: 'stretch' });
   expect(parseCommand('set alarm at 5 p.m.', false, NOW)).toEqual({ action: 'alarm', hour: 17, minute: 0, text: '' });
+});
+
+it('leaves the patterns no endless run of spaces or signs', () => {
+  for (const run of [' ', '\n', '!?', '😀']) expect(forRules(`open${run.repeat(4000)}WhatsApp`)).toBe('open WhatsApp');
+  for (const s of ['open WhatsApp', 'text Ravi: yes!!!!! 😀😀😀', 'पुणे  में']) expect(forRules(s)).toBe(s);
 });

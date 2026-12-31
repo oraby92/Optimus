@@ -109,6 +109,9 @@ const RULES: Rule[] = [
 const FILLER = /^[^\p{L}\p{M}\p{N}+]*((hey|ok|okay)\s+)?(ultron[\s,.!]+)?((please|can you|could you)\s+)*|([\s,]+(please|ultron|sir))*[^\p{L}\p{M}\p{N}%]*$/giu;
 const ON_PHONE = /\s+(on|in) (my |the |this )?(phone|mobile)$/i;
 
+/** Text with hundreds of spaces or signs in a row takes the patterns below seconds. No command has that; the AI and the chat get it as it is. */
+export const forRules = (said: string): string => said.replace(/[^\p{L}\p{M}\p{N}]{100,}/gu, ' ');
+
 /** The command *said* is, or null when it is for the AI. *linked*: the PC does these, unless you say "on my phone". */
 export function parseCommand(said: string, linked = false, now = new Date()): Command | null {
   const words = said.trim().replace(FILLER, '');

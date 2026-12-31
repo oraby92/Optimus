@@ -11,7 +11,7 @@ vi.mock('@tauri-apps/api/core', () => ({
     }
   },
 }));
-import { dropReply, noticeAsk, noticeCommand, readOut, replyWaits } from './notices';
+import { dropReply, noticeAsk, noticeCommand, readOut, replyWaits, takeReply } from './notices';
 
 const n = (x: object) => ({ key: 'k', app: 'WhatsApp', who: 'Ravi Kumar', text: 'I am outside', code: false, chat: true, canReply: true, ...x });
 const MAIL = n({ key: 'm', app: 'Gmail', who: 'City Power', text: 'Your bill is ready https://x.org/b', chat: false, canReply: false });
@@ -94,6 +94,22 @@ it('does not send on a no, on something else, or much later', async () => {
   expect(await noticeCommand('yes')).toContain('a while ago');
   vi.useRealTimers();
   expect(phone.sent).toEqual([]);
+});
+
+it('belongs to the next thing you say, and to nothing after it', async () => {
+  await noticeCommand('reply to Ravi: hello');
+  expect(takeReply()).toMatchObject({ to: 'Ravi Kumar' }); // UltronPage takes it, also for "turn on the camera"
+  expect(await noticeCommand('yes')).toBeNull(); // the yes to another question
+  // You went on while Android was still looking: the question was never asked.
+  expect(await noticeCommand('reply to Ravi: hello', false, () => false)).toBeNull();
+  expect([replyWaits(), await noticeCommand('yes'), phone.sent]).toEqual([false, null, []]);
+});
+
+it('asks again when you say only its name', async () => {
+  await noticeCommand('reply to Ravi: hello');
+  expect(await noticeCommand('Ultron')).toBe('To Ravi Kumar: “hello” Shall I send it?');
+  expect(phone.sent).toEqual([]);
+  expect(await noticeCommand('yes')).toBe('Sent to Ravi Kumar.');
 });
 
 it('says so when it can’t', async () => {

@@ -14,6 +14,7 @@ import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Base64
 import android.webkit.WebView
+import androidx.appcompat.app.AppCompatActivity
 import app.tauri.PermissionState
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -76,7 +77,7 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
     private val speaking = ConcurrentHashMap<String, Invoke>()
 
     override fun load(webView: WebView) {
-        tts = TextToSpeech(activity) { status ->
+        tts = TextToSpeech(activity.applicationContext) { status ->
             ttsReady = status == TextToSpeech.SUCCESS
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String) {}
@@ -277,9 +278,10 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(out)
     }
 
-    override fun onDestroy() {
-        recognizer?.destroy()
-        tts?.shutdown()
-        super.onDestroy()
+    /** Not when Android only builds the window anew (another text size, say): load() doesn't run a second time, and Ultron would be mute. */
+    override fun onDestroy(activity: AppCompatActivity) {
+        recognizer?.destroy() // its line to Android ends with the old window; the next question makes a new one
+        recognizer = null
+        if (!activity.isChangingConfigurations) tts?.shutdown()
     }
 }

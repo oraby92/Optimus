@@ -28,8 +28,8 @@ import { PhoneSetup, type SetupStep } from '../components/PhoneSetup';
 import { Tip } from '../components/Tip';
 import { answer, cloudNames, errorText, forgetPcKeys, gemmaState, openKeyPage, pcKeys, routes as phoneRoutes, warmGemma, why } from '../lib/brain';
 import { hydrateVault } from '../lib/vault';
-import { parseCommand, runCommand } from '../lib/commands';
-import { dropReply, noticeCommand, replyWaits } from '../lib/notices';
+import { forRules, parseCommand, runCommand } from '../lib/commands';
+import { dropReply, noticeCommand, replyWaits, takeReply } from '../lib/notices';
 import { routineCommand } from '../lib/routines';
 import { fly, pilotState, whenPilotReady } from '../lib/pilot';
 import { lessons, parseTask, runTask } from '../lib/teach';
@@ -1069,8 +1069,11 @@ export function UltronPage() {
 
   // ------------------------------------------------------------- conversation
   const respond = useCallback(
-    async (text: string, spoken = false) => {
+    async (typed: string, spoken = false) => {
+      const text = forRules(typed);
       const runId = ++runIdRef.current;
+      const still = () => runId === runIdRef.current;
+      const reply = takeReply(); // "Shall I send it?": this answers it, or it is gone
       const abort = new AbortController();
       abortRef.current = abort;
       const s = settingsRef.current;
@@ -1080,7 +1083,7 @@ export function UltronPage() {
       // panel that outlives its failure reads as a current one (the X still works).
       setErrorReport(null);
       go('thinking');
-      say({ role: 'user', text });
+      say({ role: 'user', text: typed });
       if (LEARN_VOICE.test(text)) setTour(VOICE);
 
       const view = onPhone() ? cameraCommand(text, camRef.current) : null;
@@ -1096,7 +1099,8 @@ export function UltronPage() {
         return go('idle');
       }
       // Your notifications; also the yes or no to a reply, so before anything else.
-      const noticed = onNativePhone() && !visionRef.current ? await noticeCommand(text, isSynced()) : null;
+      const noticed = onNativePhone() && (reply || !visionRef.current) ? await noticeCommand(text, isSynced(), still, reply) : null;
+      if (!still()) return;
       // A task you taught comes first: its name may read like a command ("open YouTube and…").
       const known = onNativePhone() && !noticed ? await lessons() : [];
       const task = onNativePhone() && !noticed ? parseTask(text, known.map((l) => l.name)) : null;
@@ -1110,7 +1114,7 @@ export function UltronPage() {
       }
       const newLook = onNativePhone() && !task && !noticed ? lookCommand(text) : null;
       if (newLook) setLook(newLook);
-      const routine = onNativePhone() && !task && !newLook && !noticed ? await routineCommand(text, () => runId === runIdRef.current) : null;
+      const routine = onNativePhone() && !task && !newLook && !noticed ? await routineCommand(text, still) : null;
       const command = onNativePhone() && !task && !newLook && !noticed && !routine ? parseCommand(text, isSynced()) : null;
       const did =
         noticed ||
@@ -1163,7 +1167,7 @@ export function UltronPage() {
       if (h.length && h[h.length - 1].role === 'user')
         h.push({ role: 'assistant', content: `${replyRef.current.trimEnd()}…` });
       replyRef.current = '';
-      historyRef.current.push({ role: 'user', content: text });
+      historyRef.current.push({ role: 'user', content: typed });
       // A worked example pins the persona harder than the system prompt alone:
       // Nemotron otherwise falls back to "I'm a model trained by NVIDIA".
       const persona = [
@@ -1404,8 +1408,8 @@ export function UltronPage() {
       // Saved before it is spoken: a reply you stop listening to stays in the chat.
       if (full && onPhone()) {
         const reply = cleanForSpeech(full, s.creator);
-        keepChats(() => saveTurn(chat, text, reply));
-        if (chat === MAIN) void logTurn(text, reply); // the PC shares this one; the others stay on the phone
+        keepChats(() => saveTurn(chat, typed, reply));
+        if (chat === MAIN) void logTurn(typed, reply); // the PC shares this one; the others stay on the phone
       }
       speak(pending);
       await playing;
@@ -1415,7 +1419,7 @@ export function UltronPage() {
       orbRef.current.effort = 'easy';
       // History goes back to the cloud, so store it without the creator's name.
       historyRef.current.push({ role: 'assistant', content: cleanForSpeech(full) });
-      if (full && !onPhone()) void logTurn(text, cleanForSpeech(full, s.creator)); // PC and phone share it
+      if (full && !onPhone()) void logTurn(typed, cleanForSpeech(full, s.creator)); // PC and phone share it
       awakeRef.current = Date.now() + FOLLOW_UP_MS;
       markSpoke();
       setAwakeUntil(awakeRef.current);
@@ -1428,6 +1432,7 @@ export function UltronPage() {
   /** Speak a server event (fired reminder, morning brief) without asking the model. */
   const announce = useCallback(
     async (text: string) => {
+      dropReply(); // it may ask something itself: your yes is for that
       const runId = ++runIdRef.current;
       const s = settingsRef.current;
       const shown = cleanForSpeech(text, s.creator);
@@ -1515,7 +1520,7 @@ export function UltronPage() {
         const awake = Date.now() < awakeRef.current;
         if (!awake && !WAKE.test(said)) return ignore('no “Ultron” wake word — turn it off in Settings to talk freely');
         if (!awake) orbBeat('wakeAt');
-        said = said.replace(new RegExp(`^.*?${WAKE.source}[,.!?]?\\s*`, 'i'), '') || 'Yes?';
+        said = said.replace(new RegExp(`^.*?${WAKE.source}[,.!?]?\\s*`, 'i'), '') || (replyWaits() ? 'Ultron' : 'Yes?'); // "Yes?" would be taken for your answer
       }
       await respond(said, true);
     },
@@ -1935,12 +1940,13 @@ export function UltronPage() {
     raf = requestAnimationFrame(frame);
     // Animation frames stop in a background tab, which would stop voice detection
     // too. A worker's timer keeps running there.
-    const ticker = new Worker(new URL('../lib/ticker.worker.ts', import.meta.url), { type: 'module' });
-    ticker.onmessage = () => {
+    // Not on the phone: Android's recognizer listens by itself, and nothing is drawn or measured then.
+    const ticker = onNativePhone() ? null : new Worker(new URL('../lib/ticker.worker.ts', import.meta.url), { type: 'module' });
+    if (ticker) ticker.onmessage = () => {
       if (document.hidden) frame(performance.now());
     };
     return () => {
-      ticker.terminate();
+      ticker?.terminate();
       cancelAnimationFrame(raf);
       orb?.dispose();
     };
